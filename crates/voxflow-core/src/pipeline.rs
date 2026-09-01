@@ -132,9 +132,16 @@ impl DictationPipeline {
         self.latency.mark_recording_start();
         self.latency.mark_bar_shown();
         if let Some(capture) = self.capture.as_ref() {
-            let _ = capture.drain_samples();
+            capture.begin_utterance();
         }
         StateEvent::new(self.state, None)
+    }
+
+    pub fn cancel_listening(&mut self) {
+        if let Some(capture) = self.capture.as_ref() {
+            capture.cancel_utterance();
+        }
+        self.state = DictationState::Idle;
     }
 
     pub async fn stop_and_process(

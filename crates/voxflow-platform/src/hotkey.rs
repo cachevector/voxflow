@@ -48,6 +48,10 @@ pub enum HotkeyEvent {
     /// (e.g. `ManualBindingHotkey` on GNOME) — the caller is responsible for
     /// turning this into start/stop semantics based on current state.
     Toggled,
+    /// The operating system interrupted input monitoring (for example while
+    /// locking the screen). Callers should discard any in-progress gesture
+    /// instead of waiting forever for a release event that may never arrive.
+    Interrupted,
 }
 
 #[derive(Debug, Error)]

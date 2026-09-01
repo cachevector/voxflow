@@ -87,6 +87,11 @@ pub fn spawn(app: AppHandle) {
 }
 
 fn handle_hotkey_event(app: &AppHandle, event: HotkeyEvent) {
+    if event == HotkeyEvent::Interrupted {
+        cancel_interrupted_dictation(app);
+        return;
+    }
+
     match lifecycle() {
         Lifecycle::Processing { session_id } => {
             if matches!(event, HotkeyEvent::Pressed | HotkeyEvent::Toggled) {
@@ -118,6 +123,29 @@ fn handle_hotkey_event(app: &AppHandle, event: HotkeyEvent) {
             let mode = app.state::<AppState>().engine.get_settings().dictation_mode;
             start_dictation(app, mode);
         }
+    }
+}
+
+fn cancel_interrupted_dictation(app: &AppHandle) {
+    let interrupted_session = {
+        let mut controller = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        match controller.lifecycle {
+            Lifecycle::Listening { session_id, .. } => {
+                controller.lifecycle = Lifecycle::Idle;
+                Some(session_id)
+            }
+            Lifecycle::Idle | Lifecycle::Processing { .. } => None,
+        }
+    };
+
+    if let Some(session_id) = interrupted_session {
+        tracing::info!(
+            session_id,
+            "cancelled dictation after input monitoring interruption"
+        );
+        app.state::<AppState>().engine.cancel_listening();
+        events::emit_amplitude(app, 0.0);
+        windows::hide_overlay(app);
     }
 }
 

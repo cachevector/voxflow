@@ -58,6 +58,10 @@ impl DictationEngine {
         })
     }
 
+    pub fn cancel_listening(&self) {
+        self.block_on(async { self.pipeline.write().await.cancel_listening() });
+    }
+
     /// Snapshot of the current mic input level (0.0..1.0) for the live overlay
     /// waveform. Cheap enough to poll at frame rate while listening.
     pub fn current_input_level(&self) -> f32 {

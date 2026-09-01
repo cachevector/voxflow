@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tracing::warn;
 
@@ -37,10 +38,50 @@ enum AudioCommand {
     Shutdown,
 }
 
+#[derive(Default)]
+struct CaptureBuffer {
+    samples: Vec<f32>,
+    recording: bool,
+}
+
+impl CaptureBuffer {
+    fn begin(&mut self) {
+        self.samples.clear();
+        self.recording = true;
+    }
+
+    fn push(&mut self, samples: &[f32]) {
+        if self.recording {
+            self.samples.extend_from_slice(samples);
+        }
+    }
+
+    fn finish(&mut self) -> Vec<f32> {
+        self.recording = false;
+        std::mem::take(&mut self.samples)
+    }
+
+    fn cancel(&mut self) {
+        self.recording = false;
+        self.samples.clear();
+    }
+}
+
+const CALLBACK_FRESHNESS: Duration = Duration::from_secs(2);
+
+fn unix_time_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
 /// Send+Sync handle to a background audio capture thread.
 pub struct AudioCapture {
-    buffer: Arc<Mutex<Vec<f32>>>,
+    buffer: Arc<Mutex<CaptureBuffer>>,
     healthy: Arc<AtomicBool>,
+    last_callback_ms: Arc<std::sync::atomic::AtomicU64>,
     sample_rate: u32,
     _thread: JoinHandle<()>,
     cmd_tx: std::sync::mpsc::Sender<AudioCommand>,
@@ -87,10 +128,12 @@ impl AudioCapture {
         let sample_format = config.sample_format();
         let stream_config: StreamConfig = config.into();
 
-        let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let buffer = Arc::new(Mutex::new(CaptureBuffer::default()));
         let buffer_clone = buffer.clone();
         let healthy = Arc::new(AtomicBool::new(false));
         let healthy_clone = healthy.clone();
+        let last_callback_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last_callback_clone = last_callback_ms.clone();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
 
@@ -101,6 +144,7 @@ impl AudioCapture {
                 sample_format,
                 buffer_clone,
                 healthy_clone.clone(),
+                last_callback_clone,
             );
             let stream = match stream {
                 Ok(s) => s,
@@ -142,6 +186,7 @@ impl AudioCapture {
         Ok(Self {
             buffer,
             healthy,
+            last_callback_ms,
             sample_rate,
             _thread: thread,
             cmd_tx,
@@ -157,7 +202,24 @@ impl AudioCapture {
     }
 
     pub fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::SeqCst)
+        if !self.healthy.load(Ordering::SeqCst) {
+            return false;
+        }
+        let last_callback = self.last_callback_ms.load(Ordering::SeqCst);
+        last_callback != 0
+            && unix_time_millis().saturating_sub(last_callback)
+                <= CALLBACK_FRESHNESS.as_millis() as u64
+    }
+
+    /// Begin a new utterance while keeping the underlying device stream warm.
+    /// Audio received while idle is intentionally discarded.
+    pub fn begin_utterance(&self) {
+        self.buffer.lock().begin();
+    }
+
+    /// Discard an interrupted utterance (such as a screen lock mid-gesture).
+    pub fn cancel_utterance(&self) {
+        self.buffer.lock().cancel();
     }
 
     /// Peak-normalized loudness of the most recently captured audio, without
@@ -171,11 +233,11 @@ impl AudioCapture {
         const GAIN: f32 = 3.5;
 
         let buf = self.buffer.lock();
-        if buf.is_empty() {
+        if !buf.recording || buf.samples.is_empty() {
             return 0.0;
         }
-        let start = buf.len().saturating_sub(WINDOW);
-        let window = &buf[start..];
+        let start = buf.samples.len().saturating_sub(WINDOW);
+        let window = &buf.samples[start..];
 
         let mut sum_sq = 0.0f32;
         let mut peak = 0.0f32;
@@ -192,9 +254,7 @@ impl AudioCapture {
 
     pub fn drain_samples(&self) -> Vec<f32> {
         let mut buf = self.buffer.lock();
-        let samples = buf.clone();
-        buf.clear();
-        samples
+        std::mem::take(&mut buf.samples)
     }
 
     pub fn resample_to_16k(&self, samples: &[f32]) -> Vec<f32> {
@@ -213,7 +273,7 @@ impl AudioCapture {
     }
 
     pub fn take_utterance_pcm_i16(&self) -> Vec<i16> {
-        let samples = self.drain_samples();
+        let samples = self.buffer.lock().finish();
         let resampled = self.resample_to_16k(&samples);
         resampled
             .iter()
@@ -241,13 +301,17 @@ fn build_stream(
     device: &Device,
     stream_config: &StreamConfig,
     sample_format: SampleFormat,
-    buffer: Arc<Mutex<Vec<f32>>>,
+    buffer: Arc<Mutex<CaptureBuffer>>,
     healthy: Arc<AtomicBool>,
+    last_callback_ms: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<Stream> {
     match sample_format {
         SampleFormat::F32 => device.build_input_stream(
             stream_config,
-            move |data: &[f32], _| buffer.lock().extend_from_slice(data),
+            move |data: &[f32], _| {
+                last_callback_ms.store(unix_time_millis(), Ordering::SeqCst);
+                buffer.lock().push(data);
+            },
             move |err| {
                 healthy.store(false, Ordering::SeqCst);
                 warn!("audio stream error: {err}");
@@ -257,9 +321,13 @@ fn build_stream(
         SampleFormat::I16 => device.build_input_stream(
             stream_config,
             move |data: &[i16], _| {
-                let converted: Vec<f32> =
-                    data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                buffer.lock().extend_from_slice(&converted);
+                last_callback_ms.store(unix_time_millis(), Ordering::SeqCst);
+                let mut buffer = buffer.lock();
+                if buffer.recording {
+                    buffer
+                        .samples
+                        .extend(data.iter().map(|&s| s as f32 / i16::MAX as f32));
+                }
             },
             move |err| {
                 healthy.store(false, Ordering::SeqCst);
@@ -270,11 +338,14 @@ fn build_stream(
         SampleFormat::U16 => device.build_input_stream(
             stream_config,
             move |data: &[u16], _| {
-                let converted: Vec<f32> = data
-                    .iter()
-                    .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                    .collect();
-                buffer.lock().extend_from_slice(&converted);
+                last_callback_ms.store(unix_time_millis(), Ordering::SeqCst);
+                let mut buffer = buffer.lock();
+                if buffer.recording {
+                    buffer.samples.extend(
+                        data.iter()
+                            .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0),
+                    );
+                }
             },
             move |err| {
                 healthy.store(false, Ordering::SeqCst);
@@ -289,8 +360,27 @@ fn build_stream(
 
 #[cfg(test)]
 mod tests {
+    use super::CaptureBuffer;
+
     #[test]
     fn resample_ratio() {
         assert_eq!(16000u32, super::TARGET_SAMPLE_RATE);
+    }
+
+    #[test]
+    fn idle_audio_is_not_retained() {
+        let mut buffer = CaptureBuffer::default();
+        buffer.push(&[0.1, 0.2]);
+        assert!(buffer.samples.is_empty());
+    }
+
+    #[test]
+    fn finishing_an_utterance_returns_samples_and_goes_idle() {
+        let mut buffer = CaptureBuffer::default();
+        buffer.begin();
+        buffer.push(&[0.1, 0.2]);
+        assert_eq!(buffer.finish(), vec![0.1, 0.2]);
+        buffer.push(&[0.3]);
+        assert!(buffer.samples.is_empty());
     }
 }
