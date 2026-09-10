@@ -305,7 +305,7 @@ pub enum BarPosition {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            schema_version: 5,
+            schema_version: 6,
             quality_mode: QualityMode::Hybrid,
             dictation_mode: DictationMode::PushToTalk,
             hotkey: HotkeyConfig::default(),
@@ -317,7 +317,7 @@ impl Default for Settings {
             rewrite_prompt: DEFAULT_REWRITE_PROMPT.into(),
             session_cap_seconds: 120,
             clipboard_restore: true,
-            launch_at_login: false,
+            launch_at_login: true,
             bar_position: BarPosition::default(),
             cost_control: CostControlConfig::default(),
             privacy: PrivacyConfig::default(),
@@ -409,14 +409,21 @@ pub fn load_settings() -> Result<Settings, ConfigError> {
     }
 
     let data = fs::read_to_string(&path)?;
-    let mut settings: Settings = serde_json::from_str(&data)?;
-    if settings.schema_version < 5 {
-        settings.schema_version = 5;
+    let settings: Settings = serde_json::from_str(&data)?;
+    Ok(migrate_settings(settings))
+}
+
+fn migrate_settings(mut settings: Settings) -> Settings {
+    // Earlier releases displayed this preference but did not register an OS
+    // login item, so migrate existing installs to the now-functional default.
+    if settings.schema_version < 6 {
+        settings.launch_at_login = true;
+        settings.schema_version = 6;
     }
     if settings.rewrite_prompt.trim() == LEGACY_REWRITE_PROMPT {
         settings.rewrite_prompt = DEFAULT_REWRITE_PROMPT.to_string();
     }
-    Ok(settings)
+    settings
 }
 
 pub fn save_settings(settings: &Settings) -> Result<(), ConfigError> {
@@ -440,6 +447,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.quality_mode, QualityMode::Hybrid);
         assert!(s.rewrite_enabled);
+        assert!(s.launch_at_login);
         assert_eq!(s.max_history_entries(), 50);
         assert!(s.rewrite_prompt.contains("Repair technical terms"));
     }
@@ -451,5 +459,27 @@ mod tests {
         cfg.kind = ProviderKind::CustomEndpoint;
         cfg.base_url = Some("http://raspberrypi.local:8080/v1".into());
         assert_eq!(cfg.resolved_base_url(), "http://raspberrypi.local:8080/v1");
+    }
+
+    #[test]
+    fn migration_enables_the_new_functional_login_item() {
+        let mut old = Settings::default();
+        old.schema_version = 5;
+        old.launch_at_login = false;
+
+        let migrated = migrate_settings(old);
+
+        assert_eq!(migrated.schema_version, 6);
+        assert!(migrated.launch_at_login);
+    }
+
+    #[test]
+    fn migration_preserves_an_explicit_current_opt_out() {
+        let mut current = Settings::default();
+        current.launch_at_login = false;
+
+        let migrated = migrate_settings(current);
+
+        assert!(!migrated.launch_at_login);
     }
 }

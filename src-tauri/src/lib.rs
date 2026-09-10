@@ -32,6 +32,11 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let settings = voxflow_config::load_settings().unwrap_or_default();
+            if let Err(e) =
+                commands::settings::sync_launch_at_login(app.handle(), settings.launch_at_login)
+            {
+                tracing::warn!("failed to synchronize launch-at-login setting: {e}");
+            }
             if let Some(legacy_key) = voxflow_config::legacy_plaintext_openai_key() {
                 if let Err(e) = voxflow_secrets::set_secret("transcription", &legacy_key) {
                     tracing::warn!("failed to migrate legacy API key into keychain: {e}");
