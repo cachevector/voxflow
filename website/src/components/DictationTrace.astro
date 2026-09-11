@@ -38,7 +38,7 @@ const marks = [
     <span class="dot" aria-hidden="true"></span>
     <span class="held"><kbd>⌥</kbd><kbd>⌃</kbd> held</span>
     <span class="spacer"></span>
-    <span class="mono meta">whisper.cpp · metal · on-device</span>
+    <span class="mono meta">apple speech · whisper fallback · on-device</span>
   </div>
 
   <!-- 1. Audio -->
@@ -66,7 +66,8 @@ const marks = [
   <!-- 3. Rewrite -->
   <div class="row">
     <span class="tag tag--rewrite">rewrite</span>
-    <p class="line line--clean">{clean}<span class="caret" aria-hidden="true"></span></p>
+    <p class="line line--clean line--noted">{clean}<span class="caret" aria-hidden="true"></span></p>
+    <span class="mono aside">only when the text needs it</span>
   </div>
 
   <!-- Latency ruler -->
@@ -85,8 +86,8 @@ const marks = [
 
   <figcaption id="trace-caption" class="sr-only">
     A dictation traced end to end: audio is captured and silence-trimmed, transcribed on
-    device by Whisper, rewritten into a clean sentence, and inserted at the cursor — all
-    within the 1.5 second budget.
+    device by Apple Speech, rewritten into a clean sentence because this one stumbles, and
+    inserted at the cursor — all within the 1.5 second budget.
   </figcaption>
 </figure>
 
@@ -204,6 +205,9 @@ const marks = [
   }
 
   .trimmed { font-size: 0.72rem; color: var(--text-faint); white-space: nowrap; }
+  /* Cleanup is adaptive: clean dictation never reaches a rewrite provider. */
+  .aside { font-size: 0.72rem; color: var(--text-faint); white-space: nowrap; }
+  .line--noted { grid-column: 2; }
 
   /* --- text rows --- */
   .line {
@@ -288,7 +292,7 @@ const marks = [
   @media (max-width: 720px) {
     .row { grid-template-columns: 1fr; gap: 0.5rem; padding: 0.9rem 1rem; }
     .line { grid-column: 1; }
-    .trimmed { display: none; }
+    .trimmed, .aside { display: none; }
     .mark-note { display: none; }
     .meta { display: none; }
     .wave { height: 44px; }
