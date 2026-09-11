@@ -85,6 +85,8 @@ pub fn run() {
             commands::permissions::paste_text,
             commands::permissions::whisper_model_ready,
             commands::permissions::download_whisper_model,
+            commands::permissions::get_speech_capabilities,
+            commands::permissions::prepare_speech_models,
             commands::permissions::complete_onboarding,
         ])
         .run(tauri::generate_context!())

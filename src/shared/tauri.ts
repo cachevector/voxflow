@@ -6,6 +6,8 @@ import type {
   HistoryEntry,
   HistoryCorrectionResult,
   Settings,
+  SpeechCapabilities,
+  SpeechPreparationProgress,
   StateEvent,
   VocabularySuggestion,
 } from "./types";
@@ -44,6 +46,8 @@ export const commands = {
   pasteText: (text: string) => invoke<{ success: boolean }>("paste_text", { text }),
   whisperModelReady: () => invoke<boolean>("whisper_model_ready"),
   downloadWhisperModel: () => invoke<string>("download_whisper_model"),
+  getSpeechCapabilities: () => invoke<SpeechCapabilities>("get_speech_capabilities"),
+  prepareSpeechModels: () => invoke<string>("prepare_speech_models"),
   completeOnboarding: () => invoke<void>("complete_onboarding"),
 };
 
@@ -56,4 +60,6 @@ export const events = {
     listen<VocabularySuggestion>("dictation://vocabulary-suggestion", (e) => cb(e.payload)),
   onVocabularySuggestionCleared: (cb: () => void): Promise<UnlistenFn> =>
     listen("dictation://vocabulary-suggestion-cleared", cb),
+  onSpeechPreparationProgress: (cb: (progress: SpeechPreparationProgress) => void): Promise<UnlistenFn> =>
+    listen<SpeechPreparationProgress>("speech://preparation-progress", (event) => cb(event.payload)),
 };

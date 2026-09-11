@@ -78,9 +78,15 @@ export interface RewriteCommand {
   hotkey_suffix: string | null;
 }
 
-export interface WhisperConfig {
-  model_id: string;
+export type RewritePolicy = "off" | "adaptive" | "always";
+export type TranscriptionEnginePreference = "automatic" | "apple" | "whisper";
+
+export interface SpeechConfig {
+  engine: TranscriptionEnginePreference;
+  preferred_locale: string;
+  fallback_model_id: string;
   prewarm_on_launch: boolean;
+  preparation_version: number;
 }
 
 export interface Settings {
@@ -89,10 +95,10 @@ export interface Settings {
   dictation_mode: DictationMode;
   hotkey: HotkeyConfig;
   microphone_device: string | null;
-  whisper: WhisperConfig;
+  speech: SpeechConfig;
   transcription_provider: ProviderConfig;
   rewrite_provider: ProviderConfig;
-  rewrite_enabled: boolean;
+  rewrite_policy: RewritePolicy;
   rewrite_prompt: string;
   session_cap_seconds: number;
   clipboard_restore: boolean;
@@ -157,13 +163,40 @@ export interface CostDashboard {
 export interface HistoryEntry {
   id: string;
   text: string;
+  raw_transcript: string;
+  inserted_text: string;
+  corrected_text: string | null;
   created_at: string;
   provider: string;
   model: string;
+  engine: string;
+  locale: string | null;
+  confidence: number | null;
+  fallback_reason: string | null;
+  metrics_json: string;
   duration_raw_secs: number;
   duration_billable_secs: number;
   active_app_id: string | null;
   estimated_usd: number;
+}
+
+export interface SpeechCapabilities {
+  available: boolean;
+  selected_locale: string;
+  supported_english_locales: string[];
+  installed_locales: string[];
+  downloadable_locales: string[];
+  fallback_model_id: string;
+  fallback_model_ready: boolean;
+  preparation_required: boolean;
+}
+
+export interface SpeechPreparationProgress {
+  stage: "apple_asset" | "whisper_download" | "complete";
+  fraction: number;
+  downloaded_bytes: number | null;
+  total_bytes: number | null;
+  message: string;
 }
 
 export interface HistoryCorrectionResult {

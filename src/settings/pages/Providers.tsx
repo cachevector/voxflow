@@ -7,8 +7,7 @@ export default function Providers({ settings }: PageProps) {
   const [message, setMessage] = useState<string | null>(null);
 
   const keyRefs = [
-    { ref: settings.transcription_provider.api_key_ref, label: "Transcription key" },
-    { ref: settings.rewrite_provider.api_key_ref, label: "AI Rewrite key" },
+    { ref: settings.rewrite_provider.api_key_ref, label: "Optional cleanup key" },
   ].filter((k): k is { ref: string; label: string } => Boolean(k.ref));
 
   const remove = async (keyRef: string) => {
@@ -19,8 +18,8 @@ export default function Providers({ settings }: PageProps) {
   return (
     <Section title="Providers">
       <p className="text-sm text-neutral-500">
-        Keys are entered per call type on the Transcription and AI Rewrite pages and stored in the
-        OS keychain (macOS Keychain / Windows Credential Manager) — never in plaintext settings.
+        Cleanup keys are stored in macOS Keychain and never in plaintext settings. Transcription
+        is local and does not use a cloud-provider key.
       </p>
       {keyRefs.map((k) => (
         <Row key={k.ref} label={k.label} hint={`keychain ref: ${k.ref}`}>

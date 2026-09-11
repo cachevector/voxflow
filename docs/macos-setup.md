@@ -6,7 +6,7 @@ This page is the source-build path.
 
 ## Prerequisites
 
-- macOS 13+ (Apple Silicon recommended for Metal-accelerated Whisper)
+- macOS 26+ on Apple Silicon
 - Rust stable, Xcode Command Line Tools, `cmake` (for `whisper-rs`)
 - Node.js 20+ and pnpm 9+
 - Tauri CLI via devDependency (`pnpm tauri …`)
@@ -34,7 +34,7 @@ Default: **Option+Ctrl** (hold or toggle — Settings → Hotkey). Uses `CGEvent
 
 ## Groq API key
 
-Settings → **AI Cleanup (Groq)**. Stored in Keychain under the `rewrite` secret ref. Local Whisper STT does not use Groq.
+Settings → **AI Cleanup (Groq)**. Stored in Keychain under the `rewrite` secret ref. Apple Speech and local Whisper do not use Groq; only eligible transcript text is sent for optional cleanup.
 
 ## Data paths
 

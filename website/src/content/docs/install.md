@@ -18,7 +18,7 @@ compiler.
 4. The app lives in the menu bar. There is no dock icon and no main window by
    default.
 
-macOS 13 or later. Apple Silicon is what the release build targets, so Whisper
+macOS 26 or later on Apple Silicon. Apple Speech is the primary engine and Whisper
 can use Metal.
 
 A DMG downloaded from the browser is quarantined. Until the release is

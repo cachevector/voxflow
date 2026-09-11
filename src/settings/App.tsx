@@ -19,7 +19,7 @@ const PAGES = [
   { id: "hotkey", label: "Hotkey", Component: Hotkey },
   { id: "microphone", label: "Microphone", Component: Microphone },
   { id: "history", label: "History", Component: History },
-  { id: "transcription", label: "Speech (Whisper)", Component: Transcription },
+  { id: "transcription", label: "Speech", Component: Transcription },
   { id: "dictionary", label: "Vocabulary", Component: Dictionary },
   { id: "ai-rewrite", label: "AI Cleanup (Groq)", Component: AIRewrite },
   { id: "providers", label: "Providers", Component: Providers },

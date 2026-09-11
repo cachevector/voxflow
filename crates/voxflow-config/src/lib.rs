@@ -184,6 +184,24 @@ pub enum OutputMode {
     CodePreserve,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RewritePolicy {
+    Off,
+    #[default]
+    Adaptive,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptionEnginePreference {
+    #[default]
+    Automatic,
+    Apple,
+    Whisper,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snippet {
     pub trigger: String,
@@ -239,17 +257,26 @@ pub const LEGACY_REWRITE_PROMPT: &str = "You clean up dictated speech. Remove fi
 pub const DEFAULT_REWRITE_PROMPT: &str = "You clean up dictated speech from a software engineer. Remove filler words and false starts (um, uh, hmm, er). Fix grammar, punctuation, and capitalization. Repair technical terms that speech-to-text commonly splits or misspells (product names, APIs, frameworks, CLI tools, compound words such as handoff or LeetCode). Do NOT add content, invent facts, or rephrase for style. Return ONLY the corrected text with no quotes or markdown.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WhisperConfig {
-    /// GGML model id without prefix, e.g. `small.en`.
-    pub model_id: String,
+pub struct SpeechConfig {
+    pub engine: TranscriptionEnginePreference,
+    /// `system` selects a supported English locale matching the OS, then en-US.
+    pub preferred_locale: String,
+    /// GGML fallback model id without prefix.
+    pub fallback_model_id: String,
     pub prewarm_on_launch: bool,
+    /// Incremented after the macOS 26 speech assets and turbo fallback are prepared.
+    #[serde(default)]
+    pub preparation_version: u32,
 }
 
-impl Default for WhisperConfig {
+impl Default for SpeechConfig {
     fn default() -> Self {
         Self {
-            model_id: "small.en".into(),
+            engine: TranscriptionEnginePreference::Automatic,
+            preferred_locale: "system".into(),
+            fallback_model_id: "large-v3-turbo-q5_0".into(),
             prewarm_on_launch: true,
+            preparation_version: 0,
         }
     }
 }
@@ -262,11 +289,11 @@ pub struct Settings {
     pub hotkey: HotkeyConfig,
     pub microphone_device: Option<String>,
     #[serde(default)]
-    pub whisper: WhisperConfig,
+    pub speech: SpeechConfig,
     pub transcription_provider: ProviderConfig,
     pub rewrite_provider: ProviderConfig,
-    /// AI rewrite pass runs on every transcript by default (not Pro-gated).
-    pub rewrite_enabled: bool,
+    #[serde(default)]
+    pub rewrite_policy: RewritePolicy,
     pub rewrite_prompt: String,
     pub session_cap_seconds: u32,
     pub clipboard_restore: bool,
@@ -305,15 +332,15 @@ pub enum BarPosition {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            schema_version: 6,
+            schema_version: 7,
             quality_mode: QualityMode::Hybrid,
             dictation_mode: DictationMode::PushToTalk,
             hotkey: HotkeyConfig::default(),
             microphone_device: None,
-            whisper: WhisperConfig::default(),
+            speech: SpeechConfig::default(),
             transcription_provider: ProviderConfig::default_transcription(),
             rewrite_provider: ProviderConfig::default_rewrite(),
-            rewrite_enabled: true,
+            rewrite_policy: RewritePolicy::Adaptive,
             rewrite_prompt: DEFAULT_REWRITE_PROMPT.into(),
             session_cap_seconds: 120,
             clipboard_restore: true,
@@ -409,8 +436,50 @@ pub fn load_settings() -> Result<Settings, ConfigError> {
     }
 
     let data = fs::read_to_string(&path)?;
-    let settings: Settings = serde_json::from_str(&data)?;
+    let mut value: serde_json::Value = serde_json::from_str(&data)?;
+    migrate_settings_json(&mut value);
+    let settings: Settings = serde_json::from_value(value)?;
     Ok(migrate_settings(settings))
+}
+
+fn migrate_settings_json(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+
+    if !object.contains_key("rewrite_policy") {
+        let enabled = object
+            .remove("rewrite_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        object.insert(
+            "rewrite_policy".into(),
+            serde_json::Value::String(if enabled { "adaptive" } else { "off" }.into()),
+        );
+    } else {
+        object.remove("rewrite_enabled");
+    }
+
+    if !object.contains_key("speech") {
+        let legacy_whisper = object.remove("whisper");
+        let prewarm = legacy_whisper
+            .as_ref()
+            .and_then(|v| v.get("prewarm_on_launch"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        object.insert(
+            "speech".into(),
+            serde_json::json!({
+                "engine": "automatic",
+                "preferred_locale": "system",
+                "fallback_model_id": "large-v3-turbo-q5_0",
+                "prewarm_on_launch": prewarm,
+                "preparation_version": 0
+            }),
+        );
+    } else {
+        object.remove("whisper");
+    }
 }
 
 fn migrate_settings(mut settings: Settings) -> Settings {
@@ -418,8 +487,8 @@ fn migrate_settings(mut settings: Settings) -> Settings {
     // login item, so migrate existing installs to the now-functional default.
     if settings.schema_version < 6 {
         settings.launch_at_login = true;
-        settings.schema_version = 6;
     }
+    settings.schema_version = 7;
     if settings.rewrite_prompt.trim() == LEGACY_REWRITE_PROMPT {
         settings.rewrite_prompt = DEFAULT_REWRITE_PROMPT.to_string();
     }
@@ -446,7 +515,9 @@ mod tests {
     fn default_settings_hybrid_mode() {
         let s = Settings::default();
         assert_eq!(s.quality_mode, QualityMode::Hybrid);
-        assert!(s.rewrite_enabled);
+        assert_eq!(s.rewrite_policy, RewritePolicy::Adaptive);
+        assert_eq!(s.speech.engine, TranscriptionEnginePreference::Automatic);
+        assert_eq!(s.speech.fallback_model_id, "large-v3-turbo-q5_0");
         assert!(s.launch_at_login);
         assert_eq!(s.max_history_entries(), 50);
         assert!(s.rewrite_prompt.contains("Repair technical terms"));
@@ -463,23 +534,47 @@ mod tests {
 
     #[test]
     fn migration_enables_the_new_functional_login_item() {
-        let mut old = Settings::default();
-        old.schema_version = 5;
-        old.launch_at_login = false;
+        let old = Settings {
+            schema_version: 5,
+            launch_at_login: false,
+            ..Settings::default()
+        };
 
         let migrated = migrate_settings(old);
 
-        assert_eq!(migrated.schema_version, 6);
+        assert_eq!(migrated.schema_version, 7);
         assert!(migrated.launch_at_login);
     }
 
     #[test]
     fn migration_preserves_an_explicit_current_opt_out() {
-        let mut current = Settings::default();
-        current.launch_at_login = false;
+        let current = Settings {
+            launch_at_login: false,
+            ..Settings::default()
+        };
 
         let migrated = migrate_settings(current);
 
         assert!(!migrated.launch_at_login);
+    }
+
+    #[test]
+    fn v6_json_migrates_rewrite_and_whisper_settings() {
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("speech");
+        object.remove("rewrite_policy");
+        object.insert("schema_version".into(), 6.into());
+        object.insert("rewrite_enabled".into(), false.into());
+        object.insert(
+            "whisper".into(),
+            serde_json::json!({"model_id": "small.en", "prewarm_on_launch": false}),
+        );
+
+        migrate_settings_json(&mut value);
+        let migrated: Settings = serde_json::from_value(value).unwrap();
+        assert_eq!(migrated.rewrite_policy, RewritePolicy::Off);
+        assert!(!migrated.speech.prewarm_on_launch);
+        assert_eq!(migrated.speech.fallback_model_id, "large-v3-turbo-q5_0");
     }
 }

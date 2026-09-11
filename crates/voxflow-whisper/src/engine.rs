@@ -1,6 +1,9 @@
 use crate::model::{ensure_model_downloaded, model_path_for_id};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::sync::Once;
+use std::time::Instant;
 use thiserror::Error;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -20,8 +23,18 @@ pub struct WhisperEngine {
     loaded_path: Mutex<Option<PathBuf>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct WhisperOutput {
+    pub text: String,
+    pub mean_token_probability: Option<f32>,
+    pub used_beam_retry: bool,
+    pub greedy_ms: u64,
+    pub beam_ms: Option<u64>,
+}
+
 impl WhisperEngine {
     pub fn new(model_id: impl Into<String>) -> Self {
+        configure_metal_runtime();
         Self {
             model_id: model_id.into(),
             context: Mutex::new(None),
@@ -49,10 +62,12 @@ impl WhisperEngine {
         if ctx_guard.is_some() {
             return Ok(());
         }
+        let mut context_params = WhisperContextParameters::default();
+        context_params.flash_attn(true);
         let ctx = WhisperContext::new_with_params(
             path.to_str()
                 .ok_or_else(|| WhisperError::Model("invalid model path".into()))?,
-            WhisperContextParameters::default(),
+            context_params,
         )
         .map_err(|e| WhisperError::Model(e.to_string()))?;
         *ctx_guard = Some(ctx);
@@ -66,6 +81,17 @@ impl WhisperEngine {
         sample_rate: u32,
         initial_prompt: Option<&str>,
     ) -> Result<String, WhisperError> {
+        self.transcribe_pcm_i16_detailed(pcm_i16, sample_rate, initial_prompt)
+            .await
+            .map(|output| output.text)
+    }
+
+    pub async fn transcribe_pcm_i16_detailed(
+        &self,
+        pcm_i16: &[i16],
+        sample_rate: u32,
+        initial_prompt: Option<&str>,
+    ) -> Result<WhisperOutput, WhisperError> {
         if pcm_i16.is_empty() {
             return Err(WhisperError::EmptyAudio);
         }
@@ -90,56 +116,146 @@ impl WhisperEngine {
             .as_ref()
             .ok_or_else(|| WhisperError::Model("context not loaded".into()))?;
 
-        let mut state = ctx
-            .create_state()
-            .map_err(|e| WhisperError::Inference(e.to_string()))?;
-
-        // Beam search is slower than greedy but much better at compound /
-        // proper-noun tokens (handoff vs "hand of", LeetCode vs "lead code").
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: 5,
-            patience: -1.0,
-        });
-        params.set_n_threads(num_cpus());
-        params.set_translate(false);
-        params.set_language(Some("en"));
-        params.set_temperature(0.0);
-        params.set_suppress_non_speech_tokens(true);
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        if let Some(prompt) = initial_prompt.filter(|p| !p.is_empty()) {
-            params.set_initial_prompt(prompt);
+        let greedy_started = Instant::now();
+        let mut greedy = decode(
+            ctx,
+            &audio_f32,
+            initial_prompt,
+            SamplingStrategy::Greedy { best_of: 1 },
+        )?;
+        greedy.greedy_ms = greedy_started.elapsed().as_millis() as u64;
+        if !should_retry_with_beam(&greedy) {
+            return Ok(greedy);
         }
+        let beam_started = Instant::now();
+        let mut beam = decode(
+            ctx,
+            &audio_f32,
+            initial_prompt,
+            SamplingStrategy::BeamSearch {
+                beam_size: 5,
+                patience: -1.0,
+            },
+        )?;
+        beam.used_beam_retry = true;
+        beam.greedy_ms = greedy.greedy_ms;
+        beam.beam_ms = Some(beam_started.elapsed().as_millis() as u64);
+        if beam.text.is_empty() && !greedy.text.is_empty() {
+            return Ok(greedy);
+        }
+        Ok(beam)
+    }
+}
 
-        state
-            .full(params, &audio_f32)
-            .map_err(|e| WhisperError::Inference(e.to_string()))?;
+#[cfg(target_os = "macos")]
+fn configure_metal_runtime() {
+    static CONFIGURE: Once = Once::new();
+    CONFIGURE.call_once(|| {
+        // whisper.cpp's current residency-set teardown can abort the process on
+        // macOS. This keeps Metal acceleration enabled while opting out of only
+        // that optional resource-management path.
+        std::env::set_var("GGML_METAL_NO_RESIDENCY", "1");
+    });
+}
 
-        let n = state
-            .full_n_segments()
-            .map_err(|e| WhisperError::Inference(e.to_string()))?;
-        // Whisper emits one segment per utterance chunk, each normally carrying a
-        // leading space (" Hello there." / " How are you?"). Each segment is
-        // trimmed and rejoined with exactly one space — trimming without
-        // re-adding the separator is what used to glue sentences together as
-        // "Hello there.How are you?".
-        let mut text = String::new();
-        for i in 0..n {
-            if let Ok(segment) = state.full_get_segment_text(i) {
-                let segment = segment.trim();
-                if segment.is_empty() {
-                    continue;
+#[cfg(not(target_os = "macos"))]
+fn configure_metal_runtime() {}
+
+fn decode(
+    ctx: &WhisperContext,
+    audio_f32: &[f32],
+    initial_prompt: Option<&str>,
+    strategy: SamplingStrategy,
+) -> Result<WhisperOutput, WhisperError> {
+    let mut state = ctx
+        .create_state()
+        .map_err(|e| WhisperError::Inference(e.to_string()))?;
+    let mut params = FullParams::new(strategy);
+    params.set_n_threads(num_cpus());
+    params.set_translate(false);
+    params.set_language(Some("en"));
+    params.set_no_context(true);
+    params.set_temperature(0.0);
+    params.set_suppress_nst(true);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    if let Some(prompt) = initial_prompt.filter(|p| !p.is_empty()) {
+        params.set_initial_prompt(prompt);
+    }
+
+    state
+        .full(params, audio_f32)
+        .map_err(|e| WhisperError::Inference(e.to_string()))?;
+
+    // Whisper emits one segment per utterance chunk, each normally carrying a
+    // leading space (" Hello there." / " How are you?"). Each segment is
+    // trimmed and rejoined with exactly one space — trimming without
+    // re-adding the separator is what used to glue sentences together as
+    // "Hello there.How are you?".
+    let mut text = String::new();
+    let mut probabilities = Vec::new();
+    for segment in state.as_iter() {
+        if let Ok(segment_text) = segment.to_str() {
+            let segment_text = segment_text.trim();
+            if segment_text.is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(segment_text);
+        }
+        for token_index in 0..segment.n_tokens() {
+            if let Some(token) = segment.get_token(token_index) {
+                let token_text = token.to_str_lossy().unwrap_or_default();
+                if !token_text.starts_with("<|") {
+                    probabilities.push(token.token_probability());
                 }
-                if !text.is_empty() {
-                    text.push(' ');
-                }
-                text.push_str(segment);
             }
         }
-        Ok(strip_non_speech_markers(text.trim()))
     }
+    let mean_token_probability = (!probabilities.is_empty())
+        .then(|| probabilities.iter().copied().sum::<f32>() / probabilities.len() as f32);
+    Ok(WhisperOutput {
+        text: strip_non_speech_markers(text.trim()),
+        mean_token_probability,
+        used_beam_retry: false,
+        greedy_ms: 0,
+        beam_ms: None,
+    })
+}
+
+fn should_retry_with_beam(output: &WhisperOutput) -> bool {
+    output.text.trim().is_empty()
+        || output.mean_token_probability.is_some_and(|p| p < 0.55)
+        || suspiciously_repetitive(&output.text)
+}
+
+fn suspiciously_repetitive(text: &str) -> bool {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|word| !word.is_empty())
+        .collect();
+    for width in 1..=3 {
+        if words.len() < width * 3 {
+            continue;
+        }
+        for start in 0..=words.len() - width * 3 {
+            let phrase = &words[start..start + width];
+            if phrase == &words[start + width..start + width * 2]
+                && phrase == &words[start + width * 2..start + width * 3]
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Parenthesised sound events Whisper emits when it hears no speech.
@@ -255,6 +371,17 @@ mod marker_tests {
 }
 
 fn num_cpus() -> i32 {
+    #[cfg(target_os = "macos")]
+    if let Ok(output) = std::process::Command::new("sysctl")
+        .args(["-n", "hw.perflevel0.physicalcpu"])
+        .output()
+    {
+        if let Ok(value) = String::from_utf8(output.stdout) {
+            if let Ok(cores) = value.trim().parse::<i32>() {
+                return cores.clamp(1, 8);
+            }
+        }
+    }
     std::thread::available_parallelism()
         .map(|n| n.get() as i32)
         .unwrap_or(4)

@@ -247,8 +247,18 @@ fn stop_dictation(app: &AppHandle, session_id: u64) {
 fn process_dictation(app: AppHandle, session_id: u64) {
     let app_state = app.state::<AppState>();
     let mut hide_delay = Duration::from_millis(150);
+    let completion_app = app.clone();
 
-    match app_state.engine.on_hotkey_up(None) {
+    match app_state
+        .engine
+        .on_hotkey_up_with_completion(None, move || {
+            emit_session_state(
+                &completion_app,
+                StateEvent::new(DictationState::Idle, None),
+                session_id,
+            );
+            windows::hide_overlay(&completion_app);
+        }) {
         Ok(result) => {
             let privacy = app_state.engine.get_settings().privacy;
             if privacy.learn_from_manual_edits

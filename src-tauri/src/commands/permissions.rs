@@ -1,6 +1,24 @@
 use crate::state::AppState;
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpeechPreparationProgress {
+    pub stage: String,
+    pub fraction: f32,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpeechCapabilities {
+    #[serde(flatten)]
+    pub apple: voxflow_apple_speech::SpeechCapabilities,
+    pub fallback_model_id: String,
+    pub fallback_model_ready: bool,
+    pub preparation_required: bool,
+}
 
 #[derive(Debug, Serialize)]
 pub struct PermissionStatus {
@@ -99,6 +117,118 @@ pub fn whisper_model_ready(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
+pub async fn get_speech_capabilities(app: AppHandle) -> Result<SpeechCapabilities, String> {
+    let settings_app = app.clone();
+    let settings = tauri::async_runtime::spawn_blocking(move || {
+        settings_app.state::<AppState>().engine.get_settings()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let apple =
+        voxflow_apple_speech::AppleSpeechEngine::capabilities(&settings.speech.preferred_locale)
+            .await;
+    Ok(SpeechCapabilities {
+        fallback_model_ready: voxflow_whisper::model_exists(&settings.speech.fallback_model_id),
+        fallback_model_id: settings.speech.fallback_model_id,
+        preparation_required: settings.speech.preparation_version < 1,
+        apple,
+    })
+}
+
+#[tauri::command]
+pub async fn prepare_speech_models(app: AppHandle) -> Result<String, String> {
+    let settings_app = app.clone();
+    let settings = tauri::async_runtime::spawn_blocking(move || {
+        settings_app.state::<AppState>().engine.get_settings()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let apple_app = app.clone();
+    let _ = apple_app.emit(
+        "speech://preparation-progress",
+        SpeechPreparationProgress {
+            stage: "apple_asset".into(),
+            fraction: 0.0,
+            downloaded_bytes: None,
+            total_bytes: None,
+            message: "Preparing Apple on-device speech…".into(),
+        },
+    );
+    let progress_app = app.clone();
+    if let Err(error) = voxflow_apple_speech::AppleSpeechEngine::prepare(
+        &settings.speech.preferred_locale,
+        move |fraction| {
+            let _ = progress_app.emit(
+                "speech://preparation-progress",
+                SpeechPreparationProgress {
+                    stage: "apple_asset".into(),
+                    fraction,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    message: "Installing Apple speech asset…".into(),
+                },
+            );
+        },
+    )
+    .await
+    {
+        tracing::warn!(
+            "Apple speech asset preparation failed; Automatic mode will use Whisper: {error}"
+        );
+    }
+
+    let download_app = app.clone();
+    let model_id = settings.speech.fallback_model_id.clone();
+    let progress = std::sync::Arc::new(move |downloaded, total| {
+        let fraction = if total == 0 {
+            0.0
+        } else {
+            downloaded as f32 / total as f32
+        };
+        let _ = download_app.emit(
+            "speech://preparation-progress",
+            SpeechPreparationProgress {
+                stage: "whisper_download".into(),
+                fraction,
+                downloaded_bytes: Some(downloaded),
+                total_bytes: Some(total),
+                message: "Downloading verified Whisper fallback…".into(),
+            },
+        );
+    });
+    let path = voxflow_whisper::ensure_model_downloaded_with_progress(&model_id, Some(progress))
+        .await
+        .map_err(|error| error.to_string())?;
+    let save_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = save_app.state::<AppState>();
+        let mut settings = state.engine.get_settings();
+        settings.speech.preparation_version = 1;
+        state
+            .engine
+            .save_settings(settings)
+            .map_err(|error| error.to_string())?;
+        state
+            .engine
+            .activate_fallback_model()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let _ = app.emit(
+        "speech://preparation-progress",
+        SpeechPreparationProgress {
+            stage: "complete".into(),
+            fraction: 1.0,
+            downloaded_bytes: None,
+            total_bytes: None,
+            message: "On-device transcription is ready.".into(),
+        },
+    );
+    Ok(path.display().to_string())
+}
+
+#[tauri::command]
 pub async fn download_whisper_model(app: AppHandle) -> Result<String, String> {
     // `get_settings`/`prewarm` use the engine's own runtime internally, so they
     // must not run on this async command's tokio worker.
@@ -108,8 +238,8 @@ pub async fn download_whisper_model(app: AppHandle) -> Result<String, String> {
             .state::<AppState>()
             .engine
             .get_settings()
-            .whisper
-            .model_id
+            .speech
+            .fallback_model_id
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -119,7 +249,7 @@ pub async fn download_whisper_model(app: AppHandle) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
 
     tauri::async_runtime::spawn_blocking(move || {
-        if let Err(e) = app.state::<AppState>().engine.prewarm() {
+        if let Err(e) = app.state::<AppState>().engine.activate_fallback_model() {
             tracing::warn!("prewarm after model download failed: {e}");
         }
     })

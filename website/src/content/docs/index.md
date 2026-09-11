@@ -19,7 +19,7 @@ The whole thing is MIT licensed.
    screen. Nothing takes focus.
 2. **Capture.** Audio comes in through CoreAudio and passes a voice activity detector, which
    trims the silence at either end.
-3. **Transcribe.** Whisper runs locally through `whisper.cpp` with Metal acceleration.
+3. **Transcribe.** Apple Speech runs locally first; `whisper.cpp` with Metal automatically retries low-confidence audio.
 4. **Rewrite.** The raw transcript goes through an AI cleanup pass that turns speech into a
    sentence. This is the one step that can leave your machine, and you choose where it goes.
 5. **Insert.** The finished text is pasted at the cursor, and stored in a local history
@@ -46,8 +46,7 @@ is Rust. The web layer only draws.
 VoxFlow is in early development. The supported way to install it is the
 [macOS disk image](./install). Expect a few rough edges.
 
-- **macOS** is the supported platform today. macOS 13 or later, Apple Silicon recommended so
-  Whisper can use Metal.
+- **macOS** is the supported platform today. VoxFlow requires macOS 26 or later on Apple Silicon.
 - **Linux** support is in progress. The Wayland and X11 differences around global hotkeys and
   synthetic input are real and not yet resolved.
 - **Windows** is not a target.

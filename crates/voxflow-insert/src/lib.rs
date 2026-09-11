@@ -41,6 +41,18 @@ pub trait TextInserter: Send + Sync {
         text: &str,
         restore_clipboard: bool,
     ) -> Result<InsertResult, InsertError>;
+    async fn insert_with_dispatch(
+        &self,
+        text: &str,
+        restore_clipboard: bool,
+        on_dispatched: Box<dyn FnOnce() + Send>,
+    ) -> Result<InsertResult, InsertError> {
+        let result = self.insert(text, restore_clipboard).await?;
+        if result.success {
+            on_dispatched();
+        }
+        Ok(result)
+    }
     async fn copy_only(&self, text: &str) -> Result<(), InsertError>;
 }
 
@@ -63,6 +75,23 @@ impl InsertionBridge {
             return Err(InsertError::EmptyText);
         }
         self.inner.insert(text, restore_clipboard).await
+    }
+
+    pub async fn insert_with_dispatch<F>(
+        &self,
+        text: &str,
+        restore_clipboard: bool,
+        on_dispatched: F,
+    ) -> Result<InsertResult, InsertError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if text.trim().is_empty() {
+            return Err(InsertError::EmptyText);
+        }
+        self.inner
+            .insert_with_dispatch(text, restore_clipboard, Box::new(on_dispatched))
+            .await
     }
 
     pub async fn copy_only(&self, text: &str) -> Result<(), InsertError> {

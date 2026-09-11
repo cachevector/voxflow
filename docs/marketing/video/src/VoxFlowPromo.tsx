@@ -259,7 +259,7 @@ const Tagline: React.FC = () => {
             opacity: interpolate(frame, [20, 36], [0, 1], clamp),
           }}
         >
-          Hold Option+Ctrl. Whisper transcribes on your Mac. Clean text lands at the cursor.
+          Hold Option+Ctrl. Apple Speech transcribes on your Mac, with local Whisper fallback. Clean text lands at the cursor.
         </div>
       </div>
       <Footer />

@@ -20,7 +20,15 @@ pub struct DictationEngine {
 impl DictationEngine {
     pub fn new(settings: Settings, inserter: Arc<InsertionBridge>) -> Result<Self> {
         let runtime = Runtime::new()?;
-        let whisper = Arc::new(WhisperEngine::new(settings.whisper.model_id.clone()));
+        let preferred = settings.speech.fallback_model_id.clone();
+        let model_id = if voxflow_whisper::model_exists(&preferred) {
+            preferred
+        } else if voxflow_whisper::model_exists("small.en") {
+            "small.en".into()
+        } else {
+            preferred
+        };
+        let whisper = Arc::new(WhisperEngine::new(model_id));
         let pipeline = DictationPipeline::new(settings, inserter, whisper)?;
         Ok(Self {
             runtime,
@@ -50,9 +58,22 @@ impl DictationEngine {
     }
 
     pub fn on_hotkey_up(&self, active_app_id: Option<String>) -> Result<DictationResult> {
+        self.on_hotkey_up_with_completion(active_app_id, || {})
+    }
+
+    pub fn on_hotkey_up_with_completion<F>(
+        &self,
+        active_app_id: Option<String>,
+        on_insertion_complete: F,
+    ) -> Result<DictationResult>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         self.block_on(async {
             let mut p = self.pipeline.write().await;
-            let (event, result) = p.stop_and_process(active_app_id).await?;
+            let (event, result) = p
+                .stop_and_process_with_completion(active_app_id, on_insertion_complete)
+                .await?;
             *self.last_event.lock() = Some(event);
             Ok(result)
         })
@@ -81,7 +102,7 @@ impl DictationEngine {
     }
 
     pub fn save_settings(&self, settings: Settings) -> Result<()> {
-        self.block_on(async { self.pipeline.read().await.update_settings(settings).await })
+        self.block_on(async { self.pipeline.write().await.update_settings(settings).await })
     }
 
     pub fn cost_dashboard(&self) -> voxflow_cost::CostDashboard {
@@ -167,8 +188,19 @@ impl DictationEngine {
     }
 
     pub fn whisper_model_ready(&self) -> bool {
-        let id =
-            self.block_on(async { self.pipeline.read().await.settings().await.whisper.model_id });
+        let id = self.block_on(async {
+            self.pipeline
+                .read()
+                .await
+                .settings()
+                .await
+                .speech
+                .fallback_model_id
+        });
         voxflow_whisper::model_exists(&id)
+    }
+
+    pub fn activate_fallback_model(&self) -> Result<()> {
+        self.block_on(async { self.pipeline.write().await.activate_fallback_model().await })
     }
 }

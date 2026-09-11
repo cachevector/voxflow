@@ -4,18 +4,24 @@ use anyhow::{Context, Result};
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
+use voxflow_apple_speech::AppleSpeechEngine;
 use voxflow_audio::AudioCapture;
 use voxflow_config::{
-    DictionaryEntry, OutputMode, ProviderConfig, Settings, VocabularySuggestionDismissal,
+    DictionaryEntry, OutputMode, ProviderConfig, Settings, TranscriptionEnginePreference,
+    VocabularySuggestionDismissal,
 };
 use voxflow_cost::{build_dashboard, cap_reached, MonthlyUsage, UsageRecord};
 use voxflow_history::{new_entry, HistoryStore};
 use voxflow_insert::{InsertResult, InsertionBridge};
 use voxflow_provider::{
-    apply_dictionary, apply_rules, apply_snippets, finalize_text, system_prompt_for_mode,
-    whisper_initial_prompt,
+    apply_dictionary, apply_rules, apply_snippets, finalize_text, rewritten_output_is_safe,
+    should_cloud_rewrite, system_prompt_for_mode, whisper_initial_prompt,
+};
+use voxflow_transcription::{
+    FallbackReason, StageTimings, TranscriptionEngine, TranscriptionResult,
 };
 use voxflow_vad::{VoiceActivityDetector, SAMPLE_RATE};
 use voxflow_whisper::WhisperEngine;
@@ -45,6 +51,8 @@ pub struct DictationPipeline {
     capture: Option<AudioCapture>,
     inserter: Arc<InsertionBridge>,
     whisper: Arc<WhisperEngine>,
+    apple: Option<Arc<AppleSpeechEngine>>,
+    apple_session_active: bool,
     history: HistoryStore,
     monthly_usage: MonthlyUsage,
     latency: LatencyTracker,
@@ -66,11 +74,27 @@ impl DictationPipeline {
             }
         }
 
+        let vocabulary: Vec<String> = settings
+            .dictionary
+            .iter()
+            .flat_map(|entry| {
+                [
+                    entry.term.clone(),
+                    entry.replacement.clone().unwrap_or_default(),
+                ]
+            })
+            .filter(|term| !term.is_empty())
+            .collect();
+        let apple = AppleSpeechEngine::new(&settings.speech.preferred_locale, &vocabulary)
+            .ok()
+            .map(Arc::new);
         Ok(Self {
             settings: Arc::new(RwLock::new(settings)),
             capture: None,
             inserter,
             whisper,
+            apple,
+            apple_session_active: false,
             history,
             monthly_usage,
             latency: LatencyTracker::new(),
@@ -96,7 +120,9 @@ impl DictationPipeline {
         let device = settings.microphone_device.clone();
         let capture = AudioCapture::prewarm(device.as_deref()).context("prewarm audio")?;
         self.capture = Some(capture);
-        if settings.whisper.prewarm_on_launch {
+        if settings.speech.prewarm_on_launch
+            && voxflow_whisper::model_exists(self.whisper.model_id())
+        {
             self.whisper
                 .prewarm()
                 .await
@@ -132,6 +158,21 @@ impl DictationPipeline {
         self.latency.mark_recording_start();
         self.latency.mark_bar_shown();
         if let Some(capture) = self.capture.as_ref() {
+            self.apple_session_active = false;
+            if !matches!(
+                self.settings.read().await.speech.engine,
+                TranscriptionEnginePreference::Whisper
+            ) {
+                if let Some(apple) = &self.apple {
+                    if apple.start().is_ok() {
+                        self.apple_session_active = true;
+                        let apple = apple.clone();
+                        capture.set_processed_audio_sink(Some(Arc::new(move |pcm| {
+                            let _ = apple.push_pcm(pcm);
+                        })));
+                    }
+                }
+            }
             capture.begin_utterance();
         }
         StateEvent::new(self.state, None)
@@ -140,7 +181,12 @@ impl DictationPipeline {
     pub fn cancel_listening(&mut self) {
         if let Some(capture) = self.capture.as_ref() {
             capture.cancel_utterance();
+            capture.set_processed_audio_sink(None);
         }
+        if let Some(apple) = &self.apple {
+            apple.cancel();
+        }
+        self.apple_session_active = false;
         self.state = DictationState::Idle;
     }
 
@@ -148,7 +194,20 @@ impl DictationPipeline {
         &mut self,
         active_app_id: Option<String>,
     ) -> Result<(StateEvent, DictationResult)> {
-        self.stop_and_process_inner(active_app_id).await
+        self.stop_and_process_with_completion(active_app_id, || {})
+            .await
+    }
+
+    pub async fn stop_and_process_with_completion<F>(
+        &mut self,
+        active_app_id: Option<String>,
+        on_insertion_complete: F,
+    ) -> Result<(StateEvent, DictationResult)>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.stop_and_process_inner(active_app_id, on_insertion_complete)
+            .await
     }
 
     fn error_result(&mut self, message: impl Into<String>) -> (StateEvent, DictationResult) {
@@ -172,18 +231,26 @@ impl DictationPipeline {
         voxflow_provider::build_client(config, secret)
     }
 
-    async fn stop_and_process_inner(
+    async fn stop_and_process_inner<F>(
         &mut self,
         active_app_id: Option<String>,
-    ) -> Result<(StateEvent, DictationResult)> {
+        on_insertion_complete: F,
+    ) -> Result<(StateEvent, DictationResult)>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         self.latency.mark_hotkey_up();
         self.state = DictationState::Finalizing;
 
-        let pcm_i16 = self
+        let capture = self
             .capture
             .as_ref()
-            .map(|c| c.take_utterance_pcm_i16_after_flush())
+            .map(|capture| capture.finish_utterance())
             .unwrap_or_default();
+        if let Some(audio) = self.capture.as_ref() {
+            audio.set_processed_audio_sink(None);
+        }
+        let pcm_i16 = capture.pcm_i16;
 
         // Whisper returns "[BLANK_AUDIO]" for anything at room-noise level, which
         // is indistinguishable from a pipeline fault without the captured level.
@@ -222,36 +289,100 @@ impl DictationPipeline {
         self.state = DictationState::Transcribing;
         self.latency.mark_transcribe_start();
 
-        let model = format!("whisper/{}", settings.whisper.model_id);
         let initial_prompt = whisper_initial_prompt(&settings.dictionary);
-        let mut raw_transcript = match self
-            .whisper
-            .transcribe_pcm_i16(&trim.trimmed, SAMPLE_RATE, Some(&initial_prompt))
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => return Ok(self.error_result(format!("Transcription failed: {e}"))),
-        };
+        let mut apple_candidate = None;
+        let mut fallback_reason = None;
+        if !matches!(
+            settings.speech.engine,
+            TranscriptionEnginePreference::Whisper
+        ) {
+            if self.apple_session_active {
+                if let Some(apple) = &self.apple {
+                    let started = Instant::now();
+                    match tokio::time::timeout(Duration::from_millis(450), apple.finish()).await {
+                        Ok(Ok(mut result)) => {
+                            result.dropped_audio |= capture.dropped_audio;
+                            result.timings.apple_finalize_ms =
+                                Some(started.elapsed().as_millis() as u64);
+                            fallback_reason = result.requires_fallback();
+                            apple_candidate = Some(result);
+                        }
+                        Ok(Err(error)) => {
+                            warn!("Apple transcription failed: {error}");
+                            fallback_reason = Some(FallbackReason::AppleError);
+                        }
+                        Err(_) => {
+                            apple.cancel();
+                            fallback_reason = Some(FallbackReason::FinalizationTimeout);
+                        }
+                    }
+                }
+            } else {
+                fallback_reason = Some(FallbackReason::AppleUnavailable);
+            }
+        } else {
+            fallback_reason = Some(FallbackReason::ForcedWhisper);
+        }
+        self.apple_session_active = false;
 
-        // Whisper can classify a very short valid word as blank after VAD. One
-        // bounded retry with the original timing and explicit silence context
-        // is cheap locally and avoids losing the whole utterance.
-        if raw_transcript.trim().is_empty() && trim.raw_duration_secs <= 2.0 {
-            let retry_audio = pad_with_silence(&pcm_i16, SAMPLE_RATE / 4);
-            info!(
-                raw_samples = pcm_i16.len(),
-                retry_samples = retry_audio.len(),
-                "retrying short empty transcript with untrimmed padded audio"
-            );
+        let apple_is_forced =
+            matches!(settings.speech.engine, TranscriptionEnginePreference::Apple);
+        let should_use_whisper = matches!(
+            settings.speech.engine,
+            TranscriptionEnginePreference::Whisper
+        ) || (!apple_is_forced
+            && (apple_candidate.is_none() || fallback_reason.is_some()));
+
+        let mut transcription = apple_candidate.clone();
+        if should_use_whisper {
             match self
                 .whisper
-                .transcribe_pcm_i16(&retry_audio, SAMPLE_RATE, Some(&initial_prompt))
+                .transcribe_pcm_i16_detailed(&trim.trimmed, SAMPLE_RATE, Some(&initial_prompt))
                 .await
             {
-                Ok(text) => raw_transcript = text,
-                Err(error) => warn!("short utterance retry failed: {error}"),
+                Ok(output) => {
+                    let valid = !output.text.trim().is_empty()
+                        && output.mean_token_probability.unwrap_or(1.0) >= 0.55;
+                    let whisper_result = TranscriptionResult {
+                        text: output.text,
+                        engine: TranscriptionEngine::Whisper,
+                        model: self.whisper.model_id().into(),
+                        locale: "en".into(),
+                        confidence: output.mean_token_probability,
+                        word_confidences: Vec::new(),
+                        fallback_reason: fallback_reason.clone(),
+                        dropped_audio: capture.dropped_audio,
+                        timings: StageTimings {
+                            whisper_greedy_ms: Some(output.greedy_ms),
+                            whisper_beam_ms: output.beam_ms,
+                            ..Default::default()
+                        },
+                    };
+                    if valid
+                        || transcription
+                            .as_ref()
+                            .is_none_or(|apple| apple.text.trim().is_empty())
+                    {
+                        transcription = Some(whisper_result);
+                    }
+                }
+                Err(error) => {
+                    warn!("Whisper fallback failed: {error}");
+                }
             }
         }
+
+        let Some(mut transcription) = transcription else {
+            return Ok(self.error_result(if apple_is_forced {
+                "Apple transcription failed; Apple-only mode does not use fallback"
+            } else {
+                "Transcription failed in both local engines"
+            }));
+        };
+        if apple_is_forced && transcription.engine != TranscriptionEngine::Apple {
+            return Ok(self.error_result("Apple transcription is unavailable"));
+        }
+        let raw_transcript = transcription.text.clone();
 
         self.latency.mark_transcribe_done();
 
@@ -262,31 +393,73 @@ impl DictationPipeline {
         }
 
         let estimated_usd = 0.0_f32;
-        let provider_id = "local-whisper".to_string();
+        let provider_id = match transcription.engine {
+            TranscriptionEngine::Apple => "apple-speech",
+            TranscriptionEngine::Whisper => "local-whisper",
+        }
+        .to_string();
+        let model = transcription.model.clone();
         let is_self_hosted = true;
 
+        let local_cleanup_started = Instant::now();
         let mut transcript_text = apply_rules(&raw_transcript, output_mode);
         transcript_text = apply_snippets(&transcript_text, &settings.snippets);
         transcript_text = apply_dictionary(&transcript_text, &settings.dictionary);
+        transcript_text = finalize_text(&transcript_text, output_mode);
+        transcription.timings.local_cleanup_ms = local_cleanup_started.elapsed().as_millis() as u64;
 
-        if settings.rewrite_enabled {
+        let cloud_disabled = active_app_id.as_ref().is_some_and(|id| {
+            settings
+                .app_profiles
+                .iter()
+                .any(|profile| &profile.app_id == id && profile.disable_cloud)
+        });
+        let rewrite_key_available =
+            settings
+                .rewrite_provider
+                .api_key_ref
+                .as_ref()
+                .is_some_and(|key_ref| {
+                    voxflow_secrets::get_secret(key_ref)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                });
+        if should_cloud_rewrite(settings.rewrite_policy, output_mode, &transcript_text)
+            && !cloud_disabled
+            && rewrite_key_available
+            && !self.cap_reached(&settings)
+        {
             self.state = DictationState::Cleaning;
             let rewrite_client = Self::resolve_client(&settings.rewrite_provider).await;
             let system_prompt =
                 system_prompt_for_mode(output_mode, &settings.rewrite_prompt, &settings.dictionary);
-            match rewrite_client
-                .chat_rewrite(
+            let cleanup_started = Instant::now();
+            match tokio::time::timeout(
+                Duration::from_millis(900),
+                rewrite_client.chat_rewrite(
                     &transcript_text,
                     &system_prompt,
                     &settings.rewrite_provider.model,
-                )
-                .await
+                ),
+            )
+            .await
             {
-                Ok(rewritten) if !rewritten.trim().is_empty() => {
+                Ok(Ok(rewritten))
+                    if rewritten_output_is_safe(
+                        &transcript_text,
+                        &rewritten,
+                        output_mode,
+                        &settings.dictionary,
+                    ) =>
+                {
                     transcript_text = rewritten;
+                    transcription.timings.cloud_cleanup_ms =
+                        Some(cleanup_started.elapsed().as_millis() as u64);
                 }
-                Ok(_) => warn!("rewrite returned empty, keeping local transcript"),
-                Err(e) => warn!("rewrite failed: {e}"),
+                Ok(Ok(_)) => warn!("unsafe rewrite rejected, keeping local transcript"),
+                Ok(Err(error)) => warn!("rewrite failed: {error}"),
+                Err(_) => warn!("rewrite timed out after 900 ms"),
             }
         }
 
@@ -305,7 +478,11 @@ impl DictationPipeline {
 
         let insert_result = match self
             .inserter
-            .insert(&transcript_text, settings.clipboard_restore)
+            .insert_with_dispatch(
+                &transcript_text,
+                settings.clipboard_restore,
+                on_insertion_complete,
+            )
             .await
         {
             Ok(r) => {
@@ -323,13 +500,17 @@ impl DictationPipeline {
                 }
             }
         };
-
         self.latency.mark_insert_done();
         let report = self.latency.report();
+        transcription.timings.capture_ms = report.capture_ms.unwrap_or(0);
+        transcription.timings.vad_ms = report.end_to_vad_ms.unwrap_or(0);
+        transcription.timings.insertion_ms = report.insert_ms.unwrap_or(0);
+        transcription.timings.total_after_key_up_ms = report.total_after_key_up_ms.unwrap_or(0);
         info!(?report, "dictation latency");
 
         if settings.privacy.save_history {
-            let entry = new_entry(
+            let mut entry = new_entry(
+                raw_transcript.trim().to_string(),
                 transcript_text.trim().to_string(),
                 &provider_id,
                 &model,
@@ -338,6 +519,18 @@ impl DictationPipeline {
                 active_app_id.clone(),
                 estimated_usd,
             );
+            entry.engine = match transcription.engine {
+                TranscriptionEngine::Apple => "apple".into(),
+                TranscriptionEngine::Whisper => "whisper".into(),
+            };
+            entry.locale = Some(transcription.locale.clone());
+            entry.confidence = transcription.confidence;
+            entry.fallback_reason = transcription
+                .fallback_reason
+                .as_ref()
+                .map(|reason| format!("{reason:?}"));
+            entry.metrics_json =
+                serde_json::to_string(&transcription.timings).unwrap_or_else(|_| "{}".into());
             let _ = self.history.insert(&entry);
             let _ = self.history.enforce_limit(settings.max_history_entries());
         }
@@ -359,7 +552,7 @@ impl DictationPipeline {
             &serde_json::to_string(&self.monthly_usage)?,
         );
 
-        let latency_ms = report.total_ms.unwrap_or(0);
+        let latency_ms = report.total_after_key_up_ms.unwrap_or(0);
         let event = StateEvent {
             session_id: 0,
             state: self.state,
@@ -383,9 +576,41 @@ impl DictationPipeline {
         self.settings.read().await.clone()
     }
 
-    pub async fn update_settings(&self, settings: Settings) -> Result<()> {
+    pub async fn update_settings(&mut self, settings: Settings) -> Result<()> {
         voxflow_config::save_settings(&settings)?;
+        let vocabulary: Vec<String> = settings
+            .dictionary
+            .iter()
+            .flat_map(|entry| {
+                [
+                    entry.term.clone(),
+                    entry.replacement.clone().unwrap_or_default(),
+                ]
+            })
+            .filter(|term| !term.is_empty())
+            .collect();
+        self.apple = AppleSpeechEngine::new(&settings.speech.preferred_locale, &vocabulary)
+            .ok()
+            .map(Arc::new);
+        if settings.speech.fallback_model_id != self.whisper.model_id()
+            && voxflow_whisper::model_exists(&settings.speech.fallback_model_id)
+        {
+            self.whisper = Arc::new(WhisperEngine::new(
+                settings.speech.fallback_model_id.clone(),
+            ));
+        }
         *self.settings.write().await = settings;
+        Ok(())
+    }
+
+    pub async fn activate_fallback_model(&mut self) -> Result<()> {
+        let model_id = self.settings.read().await.speech.fallback_model_id.clone();
+        let engine = Arc::new(WhisperEngine::new(model_id));
+        engine
+            .prewarm()
+            .await
+            .context("prewarm prepared fallback")?;
+        self.whisper = engine;
         Ok(())
     }
 
@@ -430,6 +655,7 @@ impl DictationPipeline {
         Ok(HistoryCorrectionResult {
             entry: voxflow_history::HistoryEntry {
                 text: corrected_text.to_string(),
+                corrected_text: Some(corrected_text.to_string()),
                 ..entry
             },
             suggestion,
@@ -562,8 +788,8 @@ impl DictationPipeline {
     pub fn cost_dashboard(&self, settings: &Settings) -> voxflow_cost::CostDashboard {
         build_dashboard(
             &self.monthly_usage,
-            &format!("{:?}", settings.transcription_provider.kind),
-            &settings.transcription_provider.model,
+            "On-device",
+            &settings.speech.fallback_model_id,
             settings.cost_control.monthly_minute_cap,
             settings.cost_control.monthly_spend_cap_usd,
             &settings.cost_control.warn_at_percent,
@@ -597,15 +823,6 @@ impl DictationPipeline {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
-}
-
-fn pad_with_silence(pcm: &[i16], samples_each_side: u32) -> Vec<i16> {
-    let padding = samples_each_side as usize;
-    let mut padded = Vec::with_capacity(pcm.len() + padding * 2);
-    padded.resize(padding, 0);
-    padded.extend_from_slice(pcm);
-    padded.resize(padded.len() + padding, 0);
-    padded
 }
 
 fn vocabulary_suggestion(original: &str, corrected: &str) -> Option<VocabularySuggestion> {
@@ -712,11 +929,5 @@ mod correction_tests {
     #[test]
     fn ignores_common_word_replacements() {
         assert!(vocabulary_suggestion("I went home", "I go home").is_none());
-    }
-
-    #[test]
-    fn short_utterance_padding_preserves_audio() {
-        let padded = pad_with_silence(&[4, 5, 6], 2);
-        assert_eq!(padded, vec![0, 0, 4, 5, 6, 0, 0]);
     }
 }

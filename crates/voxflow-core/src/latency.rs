@@ -18,10 +18,12 @@ pub struct LatencyMarks {
 pub struct LatencyReport {
     pub bar_show_ms: Option<u64>,
     pub recording_start_ms: Option<u64>,
+    pub capture_ms: Option<u64>,
     pub end_to_vad_ms: Option<u64>,
     pub transcribe_ms: Option<u64>,
     pub insert_ms: Option<u64>,
     pub total_ms: Option<u64>,
+    pub total_after_key_up_ms: Option<u64>,
 }
 
 pub struct LatencyTracker {
@@ -91,10 +93,12 @@ impl LatencyTracker {
         LatencyReport {
             bar_show_ms: diff(m.hotkey_down, m.bar_shown),
             recording_start_ms: diff(m.hotkey_down, m.recording_start),
+            capture_ms: diff(m.recording_start, m.hotkey_up),
             end_to_vad_ms: diff(m.hotkey_up, m.vad_done),
             transcribe_ms: diff(m.transcribe_start, m.transcribe_done),
             insert_ms: diff(m.insert_start, m.insert_done),
             total_ms: diff(m.hotkey_down, m.insert_done),
+            total_after_key_up_ms: diff(m.hotkey_up, m.insert_done),
         }
     }
 

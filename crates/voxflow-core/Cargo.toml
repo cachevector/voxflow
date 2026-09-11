@@ -25,3 +25,5 @@ voxflow-router.workspace = true
 voxflow-secrets.workspace = true
 voxflow-vad.workspace = true
 voxflow-whisper.workspace = true
+voxflow-transcription.workspace = true
+voxflow-apple-speech.workspace = true

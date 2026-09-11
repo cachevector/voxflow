@@ -1,15 +1,23 @@
 import type { PageProps } from "../App";
-import { Row, Section, Toggle } from "../components/Field";
+import { Row, Section, Select } from "../components/Field";
 import { ProviderConfigEditor } from "../components/ProviderConfigEditor";
 
 export default function AIRewrite({ settings, update }: PageProps) {
   return (
     <Section title="AI Rewrite">
       <Row
-        label="Rewrite every transcript"
-        hint="On by default — grammar, fillers, and technical-term repair (LeetCode, handoff, …)"
+        label="Cloud cleanup"
+        hint="Adaptive only calls Groq for prose formatting or detected disfluencies. Audio is never sent."
       >
-        <Toggle checked={settings.rewrite_enabled} onChange={(v) => update({ rewrite_enabled: v })} />
+        <Select
+          value={settings.rewrite_policy}
+          onChange={(rewrite_policy) => update({ rewrite_policy: rewrite_policy as PageProps["settings"]["rewrite_policy"] })}
+          options={[
+            { value: "off", label: "Off" },
+            { value: "adaptive", label: "Adaptive (recommended)" },
+            { value: "always", label: "Always" },
+          ]}
+        />
       </Row>
 
       <div>

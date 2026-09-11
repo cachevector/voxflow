@@ -33,9 +33,8 @@ specific app fails consistently, it is worth
 
 ## Transcription is slow
 
-- On Intel Macs there is no Metal acceleration, and Whisper is meaningfully slower. This is
-  why Apple Silicon is recommended.
-- Try a smaller Whisper model. Accuracy drops, but latency drops further.
+- VoxFlow requires Apple Silicon and macOS 26. Older or Intel Macs are not supported.
+- Confirm the Apple language asset and large-v3-turbo fallback show Ready under Speech settings.
 - Check whether the delay is transcription or the rewrite call by running with
   `RUST_LOG=voxflow=info` and reading the stage timings — see
   [Performance budget](./performance).

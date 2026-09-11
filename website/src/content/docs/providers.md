@@ -27,21 +27,20 @@ The default for the rewrite pass, because it is fast and the cleanup call is sma
 1. Create a key at [console.groq.com](https://console.groq.com).
 2. Open **Settings → AI Cleanup (Groq)** and paste it in.
 
-Local Whisper transcription does not use Groq — only the cleanup call does.
+Apple Speech and local Whisper transcription do not use Groq — only an eligible adaptive text-cleanup call does.
 
 ## OpenAI
 
 Same adapter, different base URL and key. Create a key at
 [platform.openai.com](https://platform.openai.com) and enter it under the provider settings.
 
-OpenAI can also handle transcription if you would rather not run Whisper locally, though that
-gives up the on-device privacy guarantee.
+Cloud transcription is intentionally outside VoxFlow's speech path. Apple Speech and Whisper
+keep audio on the Mac.
 
 ## A server you run yourself
 
-Point VoxFlow at any OpenAI-compatible server on your own hardware — `llama.cpp-server` or
-Ollama in OpenAI-compatible mode for the rewrite, `whisper.cpp-server` for transcription if
-you want that remote too.
+Point VoxFlow's optional cleanup at any OpenAI-compatible server on your own hardware, such as
+`llama.cpp-server` or Ollama in OpenAI-compatible mode.
 
 1. Set the provider kind to **Custom Endpoint**.
 2. Enter the base URL, for example `http://homeserver.tailnet-name.ts.net:8080/v1`.

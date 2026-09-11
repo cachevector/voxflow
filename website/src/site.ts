@@ -3,7 +3,7 @@ export const SITE = {
   name: "VoxFlow",
   tagline: "Speak anywhere. VoxFlow writes it for you.",
   description:
-    "VoxFlow is a BYOK voice dictation app for macOS. Hold Option+Ctrl, speak, and get clean text at your cursor — local Whisper transcription, an AI cleanup pass, and no subscription.",
+    "VoxFlow is an on-device voice dictation app for macOS 26+. Hold Option+Ctrl, speak, and get clean text at your cursor — Apple Speech with local Whisper fallback and optional AI cleanup.",
   url: "https://voxflow.cachevector.com",
   repo: "https://github.com/cachevector/voxflow",
   download: "https://github.com/cachevector/voxflow/releases/latest/download/VoxFlow-macos-arm64.dmg",
@@ -16,7 +16,7 @@ export const SITE = {
     "voice typing",
     "speech to text",
     "macOS dictation app",
-    "Whisper dictation",
+    "On-device dictation",
     "BYOK transcription",
     "local transcription",
     "Wispr Flow alternative",

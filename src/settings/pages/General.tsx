@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import type { PageProps } from "../App";
 import { Row, Section, Select, Toggle } from "../components/Field";
-import { commands } from "@/shared/tauri";
+import { commands, events } from "@/shared/tauri";
+import type { SpeechPreparationProgress } from "@/shared/types";
 
 export default function General({ settings, update }: PageProps) {
   const [perm, setPerm] = useState<{
@@ -13,10 +14,14 @@ export default function General({ settings, update }: PageProps) {
   } | null>(null);
   const [modelReady, setModelReady] = useState<boolean | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const [progress, setProgress] = useState<SpeechPreparationProgress | null>(null);
 
   useEffect(() => {
     commands.getPermissionStatus().then(setPerm).catch(console.error);
-    commands.whisperModelReady().then(setModelReady).catch(console.error);
+    commands.getSpeechCapabilities().then((value) => setModelReady(value.fallback_model_ready && !value.preparation_required)).catch(console.error);
+    let unlisten: (() => void) | undefined;
+    events.onSpeechPreparationProgress(setProgress).then((value) => { unlisten = value; });
+    return () => unlisten?.();
   }, []);
 
   const finishOnboarding = async () => {
@@ -27,8 +32,9 @@ export default function General({ settings, update }: PageProps) {
   const downloadModel = async () => {
     setDownloading(true);
     try {
-      await commands.downloadWhisperModel();
+      await commands.prepareSpeechModels();
       setModelReady(true);
+      update({ speech: { ...settings.speech, preparation_version: 1 } });
     } finally {
       setDownloading(false);
     }
@@ -42,12 +48,12 @@ export default function General({ settings, update }: PageProps) {
             <li>{perm?.microphone_hint ?? "Allow microphone access when prompted."}</li>
             <li>{perm?.accessibility_hint ?? "Enable Accessibility for Option+Ctrl and paste."}</li>
             <li>
-              Add your Groq API key under <strong>AI Cleanup</strong> for grammar/filler cleanup.
+              Optionally add a Groq API key under <strong>AI Cleanup</strong>. Adaptive cleanup sends text only.
             </li>
             <li>
               {modelReady
-                ? "Whisper model is ready."
-                : "Download the local Whisper model (~500MB for small.en)."}
+                ? "Apple speech and the Whisper fallback are prepared."
+                : "Prepare Apple speech and the verified local Whisper fallback (~547 MB)."}
             </li>
           </ol>
           <div className="mt-4 flex flex-wrap gap-2">
@@ -65,7 +71,7 @@ export default function General({ settings, update }: PageProps) {
                 className="rounded-lg bg-accent px-3 py-2 text-sm text-white disabled:opacity-50"
                 onClick={downloadModel}
               >
-                {downloading ? "Downloading…" : "Download Whisper model"}
+                {downloading ? progress?.message ?? "Preparing…" : "Prepare speech models"}
               </button>
             )}
             <button
@@ -76,6 +82,22 @@ export default function General({ settings, update }: PageProps) {
               Done
             </button>
           </div>
+        </Section>
+      )}
+
+      {settings.onboarding_complete && settings.speech.preparation_version < 1 && (
+        <Section title="Faster on-device speech is ready to install">
+          <p className="text-sm text-neutral-500">
+            Prepare Apple Speech and the large-v3-turbo fallback once. VoxFlow will keep using your existing local model until preparation succeeds.
+          </p>
+          <button
+            type="button"
+            disabled={downloading}
+            className="rounded-lg bg-accent px-3 py-2 text-sm text-white disabled:opacity-50"
+            onClick={downloadModel}
+          >
+            {downloading ? progress?.message ?? "Preparing…" : "Prepare speech models"}
+          </button>
         </Section>
       )}
 

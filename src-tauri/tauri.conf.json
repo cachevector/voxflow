@@ -55,7 +55,7 @@
     "category": "Utility",
     "shortDescription": "Voice dictation for macOS. Hold a hotkey, speak, and cleaned text lands at the cursor.",
     "macOS": {
-      "minimumSystemVersion": "13.0",
+      "minimumSystemVersion": "26.0",
       "signingIdentity": "Apple Development: aftaab2507@gmail.com (FC84RQ83VB)",
       "entitlements": "entitlements.plist"
     },

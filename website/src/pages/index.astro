@@ -20,7 +20,7 @@ const stages = [
   },
   {
     n: "03",
-    title: "Whisper transcribes on device",
+    title: "Apple Speech, on device",
     body: "Transcription runs locally through whisper.cpp with Metal acceleration. Your audio does not leave the machine.",
     meta: "whisper-rs · Metal",
   },
@@ -49,7 +49,7 @@ const features = [
   },
   {
     title: "Your audio stays home",
-    body: "Whisper runs on device. Only the transcript text is sent to a rewrite provider — and you choose which one, or skip the cloud entirely.",
+    body: "Apple Speech runs on device, with local Whisper as an automatic confidence fallback. Only eligible transcript text can reach an optional rewrite provider.",
   },
   {
     title: "Works where you write",
@@ -70,14 +70,14 @@ const providers = [
     name: "Fully local",
     cost: "$0",
     unit: "per month",
-    body: "Whisper on device for transcription, rewrite pass off. Nothing leaves the machine.",
+    body: "Apple Speech with local Whisper fallback, cleanup off. Nothing leaves the machine.",
     accent: false,
   },
   {
     name: "Local + cloud rewrite",
     cost: "cents",
     unit: "per month",
-    body: "Local Whisper, with Groq or OpenAI handling only the cleanup pass on short text.",
+    body: "On-device transcription, with Groq handling only adaptive cleanup on short text.",
     accent: true,
   },
   {
@@ -108,7 +108,7 @@ const faqs = [
   },
   {
     q: "Which platforms are supported?",
-    a: "macOS 13 or later, with Apple Silicon recommended for Metal-accelerated Whisper. Linux support is in progress.",
+    a: "macOS 26 or later on Apple Silicon.",
   },
   {
     q: "How is this different from Wispr Flow?",
@@ -123,7 +123,7 @@ const schema = [
     name: "VoxFlow",
     applicationCategory: "UtilitiesApplication",
     applicationSubCategory: "Voice dictation",
-    operatingSystem: "macOS 13+",
+    operatingSystem: "macOS 26+",
     description: SITE.description,
     url: SITE.url,
     softwareVersion: "0.1.0",
@@ -131,7 +131,7 @@ const schema = [
     downloadUrl: SITE.download,
     featureList: [
       "System-wide voice dictation with a global hotkey",
-      "On-device Whisper transcription with Metal acceleration",
+      "On-device Apple Speech with Metal-accelerated Whisper fallback",
       "AI rewrite pass that cleans up filler words and grammar",
       "Bring your own provider key, or self-host",
       "Local SQLite transcript history",
@@ -169,7 +169,7 @@ const schema = [
       <p class="eyebrow">Dictation for macOS · MIT licensed · bring your own key</p>
       <h1>Speak anywhere.<br /><em>VoxFlow writes it for you.</em></h1>
       <p class="lede">
-        Hold <kbd>⌥</kbd> <kbd>⌃</kbd>, say the thing, let go. Whisper transcribes it on your
+        Hold <kbd>⌥</kbd> <kbd>⌃</kbd>, say the thing, let go. Apple Speech transcribes it on your
         Mac, an AI pass turns the rambling into a sentence, and the text lands at your cursor
         in whatever app you were already in.
       </p>
@@ -178,7 +178,7 @@ const schema = [
         <a class="btn" href={withBase("/docs/install")}>Install guide</a>
       </div>
       <p class="note">
-        macOS 13+ · Apple Silicon · open the DMG, drag to Applications · Linux in progress
+        macOS 26+ · Apple Silicon · open the DMG, drag to Applications
       </p>
 
       <DictationTrace />
@@ -267,7 +267,7 @@ const schema = [
         <h2>Your voice never has to leave the machine.</h2>
       </div>
       <ul class="checks">
-        <li>Audio is transcribed on device by Whisper — no upload, no account, no telemetry.</li>
+        <li>Audio is transcribed on device by Apple Speech or local Whisper — no upload, no account, no transcript telemetry.</li>
         <li>Provider keys are stored in the macOS Keychain, not in a settings file.</li>
         <li>Transcript history is a local SQLite database you can read or delete yourself.</li>
         <li>Turn the rewrite pass off and VoxFlow makes no network calls at all.</li>

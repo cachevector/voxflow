@@ -5,6 +5,9 @@ members = [
     "crates/voxflow-audio",
     "crates/voxflow-vad",
     "crates/voxflow-whisper",
+    "crates/voxflow-transcription",
+    "crates/voxflow-apple-speech",
+    "crates/voxflow-benchmark",
     "crates/voxflow-provider",
     "crates/voxflow-router",
     "crates/voxflow-insert",
@@ -30,6 +33,7 @@ arboard = "3"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
+futures-util = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 cpal = "0.15"
 directories = "5"
@@ -41,6 +45,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1"
@@ -59,6 +64,8 @@ voxflow-router = { path = "crates/voxflow-router" }
 voxflow-secrets = { path = "crates/voxflow-secrets" }
 voxflow-vad = { path = "crates/voxflow-vad" }
 voxflow-whisper = { path = "crates/voxflow-whisper" }
+voxflow-transcription = { path = "crates/voxflow-transcription" }
+voxflow-apple-speech = { path = "crates/voxflow-apple-speech" }
 voxflow-platform = { path = "crates/voxflow-platform" }
 
 [profile.release]

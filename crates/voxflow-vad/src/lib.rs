@@ -17,6 +17,61 @@ pub struct VoiceActivityDetector {
     vad: Vad,
 }
 
+/// Incremental 30 ms VAD gate. It delays output until speech is detected, then
+/// releases the retained pre-roll and one continuous span. If VAD never fires,
+/// it returns the complete input at finish so a false negative cannot erase a
+/// short utterance.
+pub struct IncrementalVoiceActivityDetector {
+    detector: VoiceActivityDetector,
+    pending: Vec<i16>,
+    before_speech: Vec<i16>,
+    speech_started: bool,
+}
+
+impl Default for IncrementalVoiceActivityDetector {
+    fn default() -> Self {
+        Self {
+            detector: VoiceActivityDetector::default_detector(),
+            pending: Vec::new(),
+            before_speech: Vec::new(),
+            speech_started: false,
+        }
+    }
+}
+
+impl IncrementalVoiceActivityDetector {
+    pub fn push(&mut self, pcm: &[i16]) -> Result<Vec<i16>, VadError> {
+        self.pending.extend_from_slice(pcm);
+        let mut accepted = Vec::new();
+        while self.pending.len() >= FRAME_SAMPLES {
+            let frame: Vec<i16> = self.pending.drain(..FRAME_SAMPLES).collect();
+            if self.speech_started {
+                accepted.extend(frame);
+            } else {
+                self.before_speech.extend_from_slice(&frame);
+                if self.detector.is_speech_frame(&frame)? {
+                    self.speech_started = true;
+                    let keep = PRE_ROLL_FRAMES * FRAME_SAMPLES;
+                    let start = self.before_speech.len().saturating_sub(keep);
+                    accepted.extend_from_slice(&self.before_speech[start..]);
+                    self.before_speech.clear();
+                }
+            }
+        }
+        Ok(accepted)
+    }
+
+    pub fn finish(&mut self) -> Vec<i16> {
+        if self.speech_started {
+            std::mem::take(&mut self.pending)
+        } else {
+            let mut all = std::mem::take(&mut self.before_speech);
+            all.append(&mut self.pending);
+            all
+        }
+    }
+}
+
 impl VoiceActivityDetector {
     pub fn new(aggressiveness: u8) -> Self {
         let mode = match aggressiveness {
@@ -132,5 +187,14 @@ mod tests {
     fn no_detected_speech_keeps_full_recording() {
         let pcm = vec![1_i16; 2 * FRAME_SAMPLES + 17];
         assert_eq!(contiguous_speech_span(&pcm, &[]), pcm);
+    }
+
+    #[test]
+    fn incremental_vad_never_discards_an_unclassified_utterance() {
+        let input = vec![0_i16; FRAME_SAMPLES * 2 + 17];
+        let mut vad = IncrementalVoiceActivityDetector::default();
+        let mut output = vad.push(&input).unwrap();
+        output.extend(vad.finish());
+        assert_eq!(output, input);
     }
 }

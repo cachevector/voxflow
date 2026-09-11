@@ -12,7 +12,7 @@ been decided.
 ## The pipeline
 
 ```
-Hotkey → Audio capture (CPAL) → VAD (WebRTC) → Whisper (local)
+Hotkey → Audio capture (CPAL) → VAD (WebRTC) → Apple Speech (local) → confidence routing → Whisper fallback (local)
        → AI rewrite → Insert at cursor → History
 ```
 

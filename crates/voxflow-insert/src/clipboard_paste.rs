@@ -27,6 +27,16 @@ impl TextInserter for ClipboardPasteInserter {
         text: &str,
         restore_clipboard: bool,
     ) -> Result<InsertResult, InsertError> {
+        self.insert_with_dispatch(text, restore_clipboard, Box::new(|| {}))
+            .await
+    }
+
+    async fn insert_with_dispatch(
+        &self,
+        text: &str,
+        restore_clipboard: bool,
+        on_dispatched: Box<dyn FnOnce() + Send>,
+    ) -> Result<InsertResult, InsertError> {
         if text.trim().is_empty() {
             return Err(InsertError::EmptyText);
         }
@@ -44,6 +54,7 @@ impl TextInserter for ClipboardPasteInserter {
             .map_err(|e| InsertError::PasteFailed(e.to_string()))?;
 
         simulate_paste().map_err(|e| InsertError::PasteFailed(e.to_string()))?;
+        on_dispatched();
 
         let restored_clipboard = if let Some(prev) = previous {
             tokio::time::sleep(self.restore_delay).await;

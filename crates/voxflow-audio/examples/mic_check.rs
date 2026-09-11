@@ -22,9 +22,14 @@ fn main() -> Result<()> {
         capture.sample_rate()
     );
 
-    let _ = capture.drain_samples();
+    capture.begin_utterance();
     std::thread::sleep(std::time::Duration::from_secs(4));
-    let samples = capture.drain_samples();
+    let samples: Vec<f32> = capture
+        .finish_utterance()
+        .pcm_i16
+        .into_iter()
+        .map(|sample| sample as f32 / i16::MAX as f32)
+        .collect();
 
     let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
     let rms = if samples.is_empty() {

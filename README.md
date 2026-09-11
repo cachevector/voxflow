@@ -17,11 +17,11 @@
   <a href="https://voxflow.cachevector.com/docs">Docs</a>
 </p>
 
-VoxFlow is voice dictation for macOS that feels like part of the OS. Whisper transcribes on your machine. An AI pass turns the rambling into a sentence. The result is pasted where you were already typing.
+VoxFlow is voice dictation for macOS that feels like part of the OS. Apple's on-device DictationTranscriber provides the fast path, with local Whisper as an automatic accuracy fallback. Optional cleanup turns rambling into a sentence, then the result is pasted where you were already typing.
 
 No subscription. No account. You bring the key, or you bring nothing at all and stay fully local.
 
-macOS 13 or later. Apple Silicon recommended. Linux is on the way.
+macOS 26 or later on Apple Silicon.
 
 ## The workflow
 
@@ -29,7 +29,7 @@ Five stages between your voice and your cursor.
 
 1. **Hold the keys.** Option+Ctrl, anywhere in macOS. A small pill fades in at the bottom of the screen. Nothing takes focus. Nothing covers what you were reading.
 2. **Speak.** Audio is captured and gated by a voice activity detector, so the silence at either end never reaches the model.
-3. **Whisper transcribes on device.** Your audio does not leave the machine.
+3. **Apple Speech transcribes on device.** Low-confidence results automatically retry with local Whisper. Your audio does not leave the machine.
 4. **An AI pass cleans it up.** Fillers drop. Grammar lands. You get a sentence you would have typed. On by default, not a paid add-on. Turn it off if you want.
 5. **It lands at your cursor.** Editor, terminal, browser, chat, mail. Every transcript is kept locally so you can recover one you lost.
 
@@ -65,7 +65,7 @@ Same idea as the paid dictation apps. Different economics, and a different priva
 
 ## Get it on your Mac
 
-macOS 13+, Apple Silicon.
+macOS 26+, Apple Silicon.
 
 1. Download [VoxFlow-macos-arm64.dmg](https://github.com/cachevector/voxflow/releases/latest/download/VoxFlow-macos-arm64.dmg).
 2. Open the disk image and drag VoxFlow into Applications.
@@ -75,7 +75,9 @@ macOS 13+, Apple Silicon.
 
 A browser-downloaded DMG is quarantined until the release is notarized. On this Mac, `pnpm tauri build` still produces an app you can open directly.
 
-Need Linux notes, provider setup, or a source build? Start at [the docs](https://voxflow.cachevector.com/docs) or [docs/macos-setup.md](docs/macos-setup.md).
+Need cleanup-provider setup or a source build? Start at [the docs](https://voxflow.cachevector.com/docs) or [docs/macos-setup.md](docs/macos-setup.md).
+
+Accuracy and latency corpus runs are documented in [docs/speech-benchmark.md](docs/speech-benchmark.md).
 
 ## License
 
