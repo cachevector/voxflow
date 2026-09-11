@@ -1,24 +1,29 @@
 ---
-// Reduced VoxFlow mark: the mic capsule + pickup arc from the app's overlay pill
-// (src/overlay/components/LogoMark.tsx), so the site and the product agree.
+// The macOS dock icon, used verbatim so the site and the app in your Dock are
+// the same mark. It is a white squircle tile with fixed colours — unlike the
+// old glyph it does not inherit currentColor, which is the point: an app icon
+// should look identical wherever it appears.
+import { withBase } from "../site";
 interface Props { size?: number; }
 const { size = 26 } = Astro.props;
 ---
-<svg
+<img
+  src={withBase("/icon.png")}
   width={size}
   height={size}
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
+  alt=""
   aria-hidden="true"
+  decoding="async"
   class="mark"
->
-  <rect x="9" y="2" width="6" height="11" rx="3" fill="currentColor" stroke="none" />
-  <path d="M6 11.5v.5a6 6 0 0 0 12 0v-.5" />
-  <path d="M12 19.5V22" />
-</svg>
+  style={`--logo-size:${size}px`}
+/>
 <style>
-  .mark { color: var(--signal); flex: none; }
+  /* Served at 256px and drawn at 22-26px, so retina gets the detail it needs. */
+  .mark {
+    width: var(--logo-size);
+    height: var(--logo-size);
+    flex: none;
+    border-radius: 22%;
+    display: block;
+  }
 </style>

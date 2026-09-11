@@ -2,7 +2,7 @@
 title: Architecture
 description: How the VoxFlow Rust workspace is laid out — the crates, the pipeline they form, and how the Tauri shell sits on top of them.
 group: Under the hood
-order: 6
+order: 8
 ---
 
 VoxFlow is a Rust core with a Tauri 2 + React shell on top. The split is deliberate: anything

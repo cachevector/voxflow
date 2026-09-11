@@ -2,7 +2,7 @@
 title: Troubleshooting
 description: Fixes for the failures people actually hit — a dead hotkey, silent recordings, text that never arrives, and slow transcription.
 group: Under the hood
-order: 8
+order: 10
 ---
 
 ## The hotkey does nothing

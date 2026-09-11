@@ -3,8 +3,13 @@
 Marketing site and documentation for VoxFlow, built with [Astro](https://astro.build).
 Deployed to GitHub Pages at [voxflow.cachevector.com](https://voxflow.cachevector.com).
 
-This is a standalone project — it has its own `package.json` and lockfile and is not part of
-the root pnpm workspace or the Tauri app's build.
+This is a standalone project — it has its own `package.json`, lockfile, and
+`pnpm-workspace.yaml`, and is not part of the root pnpm workspace or the Tauri app's build.
+
+That `pnpm-workspace.yaml` is load-bearing: it makes this directory its own workspace root so
+`pnpm` stops walking up the tree. Without it, `pnpm` finds the repository root's workspace
+file, decides this package is not a member, prints `Done in 400ms` having installed nothing,
+and the next `pnpm build` fails with `astro: command not found`.
 
 ## Commands
 

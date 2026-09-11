@@ -5,12 +5,17 @@
  * fontconfig and will not see the site's webfonts. Run via `pnpm og`; the
  * build script runs it automatically.
  */
-import { writeFile, mkdir } from "node:fs/promises";
+import { writeFile, mkdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import sharp from "sharp";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+// The same mark that sits in the macOS Dock, so a shared link and the app agree.
+const iconDataUri =
+  "data:image/png;base64," +
+  (await readFile(join(root, "public", "icon.png"))).toString("base64");
 
 // Same envelope shape as the hero waveform: silence, speech, silence.
 const bars = [3, 4, 3, 14, 30, 46, 38, 58, 70, 53, 79, 64, 49, 73, 86, 68, 52,
@@ -45,11 +50,9 @@ const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" v
   <rect width="1200" height="630" fill="url(#glow)"/>
   <rect y="626" width="1200" height="4" fill="#00b2c5"/>
 
-  <g transform="translate(100,86)">
-    <rect x="0" y="0" width="11" height="20" rx="5.5" fill="#00b2c5"/>
-    <path d="M-4.5 19.5v1a10 10 0 0 0 20 0v-1" fill="none" stroke="#00b2c5" stroke-width="3.4" stroke-linecap="round"/>
-    <path d="M5.5 31v4.5" fill="none" stroke="#00b2c5" stroke-width="3.4" stroke-linecap="round"/>
-    <text x="34" y="30" font-family="Helvetica Neue, Helvetica, Arial" font-size="27" font-weight="700" fill="#eaf2f6" letter-spacing="-0.4">VoxFlow</text>
+  <g transform="translate(100,80)">
+    <image href="${iconDataUri}" x="0" y="0" width="52" height="52"/>
+    <text x="68" y="35" font-family="Helvetica Neue, Helvetica, Arial" font-size="27" font-weight="700" fill="#eaf2f6" letter-spacing="-0.4">VoxFlow</text>
   </g>
 
   <text x="100" y="250" font-family="Helvetica Neue, Helvetica, Arial" font-size="76" font-weight="700" fill="#eaf2f6" letter-spacing="-2.6">Speak anywhere.</text>

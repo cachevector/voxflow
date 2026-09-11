@@ -29,7 +29,9 @@ const organization = {
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="generator" content={Astro.generator} />
-    <link rel="icon" href={withBase("/favicon.svg")} type="image/svg+xml" />
+    <link rel="icon" href={withBase("/favicon-32.png")} sizes="32x32" type="image/png" />
+    <link rel="icon" href={withBase("/favicon-16.png")} sizes="16x16" type="image/png" />
+    <link rel="apple-touch-icon" href={withBase("/apple-touch-icon.png")} />
     <link rel="sitemap" href={withBase("/sitemap-index.xml")} />
     <meta name="theme-color" content="#0b1219" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#f6f8f9" media="(prefers-color-scheme: light)" />

@@ -21,8 +21,8 @@ const stages = [
   {
     n: "03",
     title: "Apple Speech, on device",
-    body: "Transcription runs locally through whisper.cpp with Metal acceleration. Your audio does not leave the machine.",
-    meta: "whisper-rs · Metal",
+    body: "Transcription runs on your Mac through Apple's SpeechAnalyzer. When it comes back unsure, the audio is re-run through local Whisper with Metal acceleration. Either way it does not leave the machine — the fallback model downloads once, on first use.",
+    meta: "SpeechAnalyzer · whisper-rs fallback · Metal",
   },
   {
     n: "04",
@@ -33,8 +33,8 @@ const stages = [
   {
     n: "05",
     title: "It lands at your cursor",
-    body: "The finished text is pasted into whatever app had focus — editor, terminal, browser, chat. Every transcript is kept locally so you can recover one you lost.",
-    meta: "Accessibility paste · SQLite history",
+    body: "The finished text is pasted into whatever app had focus — editor, terminal, browser, chat. VoxFlow puts the text on the clipboard, sends Cmd+V, and then puts your old clipboard back.",
+    meta: "Clipboard paste · SQLite history, 30 days by default",
   },
 ];
 
@@ -44,8 +44,8 @@ const features = [
     body: "One pill at the bottom of the screen while you talk, and nothing else. No window opens, no focus is stolen, no modal interrupts you.",
   },
   {
-    title: "Fast enough to trust",
-    body: "The pill is up in 80 ms and text lands inside 1.5 seconds for a short phrase. The hot path is Rust; the interface only renders.",
+    title: "Built to stay out of the latency budget",
+    body: "VoxFlow targets an 80 ms pill and text inside 1.5 s for a short phrase. The hot path is Rust; the interface only renders.",
   },
   {
     title: "Your audio stays home",
@@ -53,15 +53,60 @@ const features = [
   },
   {
     title: "Works where you write",
-    body: "Insertion is system-wide, so the same hotkey works in Cursor, VS Code, Slack, Gmail, Notion, Obsidian, browsers, and terminals.",
+    body: "Insertion is system-wide, so the same hotkey works in Cursor, VS Code, Slack, Gmail, Notion, Obsidian, browsers, and terminals — anywhere Cmd+V works.",
   },
   {
     title: "Keys live in the Keychain",
     body: "Provider keys are stored through the macOS Keychain, never in a plaintext settings file. Local history is a SQLite file you own.",
   },
   {
+    title: "Different voice per app",
+    body: "Per-app profiles pick the output mode for whatever has focus — Markdown in Obsidian, Terminal-safe in iTerm, Code-preserve in Cursor, Email in Mail.",
+  },
+  {
+    title: "Learns the words you use",
+    body: "Add preferred spellings and VoxFlow biases both speech engines toward them, so it writes handoff instead of hand of. Fix a word by hand and it offers to remember it.",
+  },
+  {
+    title: "Spends the expensive model only when it matters",
+    body: "Hybrid routing keeps short, clean audio on the cheap model and sends anything long or noisy to the accurate one, then drops to the cheap tier once you hit your cap.",
+  },
+  {
     title: "Costs you can see",
     body: "VoxFlow tracks what each dictation costs, projects the month, and warns you at 50, 80, and 100 percent of a cap you set.",
+  },
+];
+
+// Captured from the shipping settings UI. Dimensions are the real intrinsic
+// sizes so the browser reserves the space and nothing shifts on load.
+const shots = [
+  {
+    src: "/shots/vocabulary.png",
+    w: 1200,
+    h: 786,
+    title: "Teach it your vocabulary",
+    body: "Preferred spellings bias Apple Speech and Whisper alike; a replacement fixes a specific mishear after the fact.",
+  },
+  {
+    src: "/shots/cost.png",
+    w: 1200,
+    h: 504,
+    title: "Watch what it costs",
+    body: "Minutes, spend, and a projection for the month, against a cap you set.",
+  },
+  {
+    src: "/shots/history.png",
+    w: 1200,
+    h: 775,
+    title: "Every dictation, kept locally",
+    body: "Copy it, paste it again, or correct it — and a correction can teach the vocabulary.",
+  },
+  {
+    src: "/shots/privacy.png",
+    w: 1200,
+    h: 659,
+    title: "Privacy you can inspect",
+    body: "Audio is never written to disk, history expires on a schedule, and password managers are blocked outright.",
   },
 ];
 
@@ -92,7 +137,7 @@ const providers = [
 const faqs = [
   {
     q: "Does my voice get sent to the cloud?",
-    a: "No. Transcription runs on your Mac through whisper.cpp with Metal acceleration. Only the resulting text is sent to a rewrite provider, and you can turn the rewrite pass off to keep everything on device.",
+    a: "No. Transcription runs on your Mac — Apple\u2019s SpeechAnalyzer first, and local Whisper when it is unsure. The Whisper fallback model is downloaded once, on first use. Only the resulting text can reach a rewrite provider, and you can turn the rewrite pass off to keep everything on device.",
   },
   {
     q: "Is VoxFlow a subscription?",
@@ -100,7 +145,7 @@ const faqs = [
   },
   {
     q: "Which apps does it work in?",
-    a: "Any app that accepts text. Insertion happens at the system level through macOS Accessibility, so the same hotkey works in editors, terminals, browsers, chat apps, and email.",
+    a: "Any app that accepts text. VoxFlow copies the result to the clipboard and sends Cmd+V, then restores what you had on the clipboard before — so it works in editors, terminals, browsers, chat apps, and email. Accessibility permission is what lets VoxFlow watch for the hotkey.",
   },
   {
     q: "What is the hotkey?",
@@ -126,7 +171,7 @@ const schema = [
     operatingSystem: "macOS 26+",
     description: SITE.description,
     url: SITE.url,
-    softwareVersion: "0.1.0",
+    softwareVersion: "0.1.0-alpha.3",
     license: "https://opensource.org/licenses/MIT",
     downloadUrl: SITE.download,
     featureList: [
@@ -134,6 +179,9 @@ const schema = [
       "On-device Apple Speech with Metal-accelerated Whisper fallback",
       "AI rewrite pass that cleans up filler words and grammar",
       "Bring your own provider key, or self-host",
+      "Per-app output profiles, including Markdown, Terminal-safe, and Code-preserve",
+      "Hybrid model routing between a cheap and an accurate tier",
+      "Custom vocabulary that biases both speech engines and learns from your corrections",
       "Local SQLite transcript history",
       "Per-dictation cost tracking with monthly caps",
     ],
@@ -225,6 +273,51 @@ const schema = [
             <h3>{f.title}</h3>
             <p>{f.body}</p>
           </article>
+        ))}
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Inside the app ───────────────────────────────── -->
+  <section id="inside" class="band band--seam">
+    <div class="wrap">
+      <header class="section-head">
+        <p class="eyebrow">Inside the app</p>
+        <h2>Settings that match how you actually work.</h2>
+        <p class="section-sub">
+          VoxFlow is one pill while you talk. Everything else lives in a settings window you
+          open when you need it, and not before.
+        </p>
+      </header>
+
+      <figure class="shot shot--lead">
+        <img
+          src={withBase("/shots/per-app.png")}
+          width="1200"
+          height="1139"
+          loading="lazy"
+          decoding="async"
+          alt="Per-App Profiles in VoxFlow settings: Cursor set to Code-preserve, iTerm to Terminal-safe with cloud disabled, Obsidian to Markdown, and Mail to Email."
+        />
+        <figcaption>
+          <strong>A different voice per app.</strong> Code-preserve in Cursor, Terminal-safe in
+          iTerm with the cloud switched off entirely, Markdown in Obsidian, Email in Mail.
+        </figcaption>
+      </figure>
+
+      <div class="shot-grid">
+        {shots.map((sh) => (
+          <figure class="shot">
+            <img
+              src={withBase(sh.src)}
+              width={sh.w}
+              height={sh.h}
+              loading="lazy"
+              decoding="async"
+              alt={`${sh.title} — VoxFlow settings.`}
+            />
+            <figcaption><strong>{sh.title}</strong> {sh.body}</figcaption>
+          </figure>
         ))}
       </div>
     </div>
@@ -397,6 +490,49 @@ const schema = [
     border-top: 1px solid var(--line-soft);
   }
   .band--tint { background: color-mix(in srgb, var(--surface) 45%, var(--ground)); }
+
+  /* Two plain bands meet here, so draw the seam rather than relying on tone. */
+  .band--seam { border-top: 1px solid var(--line-soft); }
+
+  .shot-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 2rem 1.75rem;
+    margin-top: 2rem;
+  }
+
+  .shot { margin: 0; }
+
+  /* The captures are dark-UI PNGs; in light mode a plain white page makes them
+     float, so they always sit on their own dark plate with a soft edge. */
+  .shot img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: #0b1219;
+    box-shadow: var(--shadow);
+  }
+
+  .shot figcaption {
+    margin-top: 0.85rem;
+    color: var(--text-muted);
+    font-size: 0.92rem;
+    line-height: 1.55;
+    max-width: 56ch;
+  }
+
+  .shot figcaption strong { color: var(--text); font-weight: 600; }
+
+  .shot--lead { margin-top: 0.5rem; }
+  .shot--lead img { max-width: 860px; margin-inline: auto; }
+  .shot--lead figcaption { max-width: 68ch; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .shot img { transition: border-color 160ms ease; }
+  }
+  .shot img:hover { border-color: color-mix(in srgb, var(--signal) 45%, var(--line)); }
   .section-head { max-width: 60ch; margin-bottom: 2.8rem; }
   .section-head h2 {
     font-size: clamp(1.75rem, 3.6vw, 2.6rem);

@@ -2,7 +2,7 @@
 title: Performance budget
 description: The latency and resource targets VoxFlow is built against, and how they are measured.
 group: Under the hood
-order: 7
+order: 9
 ---
 
 Dictation is only useful if it feels instant. These are the numbers the implementation is

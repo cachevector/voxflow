@@ -1,0 +1,5 @@
+# Makes this directory its own pnpm workspace root, so pnpm stops walking up to
+# the repo root. Without it, pnpm finds the root workspace, decides this package
+# is not a member, and silently installs nothing.
+packages:
+  - "."
