@@ -2,9 +2,10 @@
 /**
  * The signature element: one dictation, traced end to end.
  *
- * Every number on the ruler is the real budget from docs/performance-budget.md,
- * and the three rows are the three things VoxFlow actually does — capture the
- * audio, transcribe it, then rewrite it before it lands at your cursor.
+ * The ruler shows the latency *targets* from docs/performance-budget.md — they
+ * are a budget the implementation is held to, not measurements, and the label
+ * says so. The three rows are the three things VoxFlow actually does — capture
+ * the audio, transcribe it, then rewrite it before it lands at your cursor.
  * Cyan marks live audio; amber marks the AI rewrite pass, the same way the
  * colour is used everywhere else on this site.
  */
@@ -39,6 +40,13 @@ const marks = [
     <span class="held"><kbd>⌥</kbd><kbd>⌃</kbd> held</span>
     <span class="spacer"></span>
     <span class="mono meta">apple speech · whisper fallback · on-device</span>
+    <button class="replay mono" type="button" data-trace-replay hidden>
+      <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor"
+           stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+        <path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" />
+      </svg>
+      replay
+    </button>
   </div>
 
   <!-- 1. Audio -->
@@ -71,6 +79,7 @@ const marks = [
   </div>
 
   <!-- Latency ruler -->
+  <p class="ruler-caption mono" aria-hidden="true">latency target</p>
   <div class="ruler" aria-hidden="true">
    <div class="ruler-inner">
     <span class="track"></span>
@@ -204,10 +213,43 @@ const marks = [
     to { opacity: 0.55; }
   }
 
+  .trace.is-resetting *,
+  .trace.is-resetting *::before,
+  .trace.is-resetting *::after { animation: none !important; }
+
+  .replay {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.34rem;
+    padding: 0.22rem 0.55rem;
+    margin-left: 0.7rem;
+    font-size: 0.68rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  .replay:hover {
+    color: var(--signal-bright);
+    border-color: color-mix(in srgb, var(--signal) 50%, var(--line));
+  }
+  .replay svg { flex: none; }
+
+  .ruler-caption {
+    margin: 0;
+    padding: 0.9rem 1.15rem 0;
+    font-size: 0.64rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+  }
+
   .trimmed { font-size: 0.72rem; color: var(--text-faint); white-space: nowrap; }
   /* Cleanup is adaptive: clean dictation never reaches a rewrite provider. */
   .aside { font-size: 0.72rem; color: var(--text-faint); white-space: nowrap; }
-  .line--noted { grid-column: 2; }
 
   /* --- text rows --- */
   .line {
@@ -215,6 +257,9 @@ const marks = [
     font-size: clamp(0.95rem, 1.6vw, 1.08rem);
     animation: fadeUp 0.5s ease both;
   }
+  /* Must follow `.line`: equal specificity, so source order decides. Keeps the
+     clean line in column 2 and leaves column 3 for the adaptive-cleanup note. */
+  .line--noted { grid-column: 2; }
   .line--raw {
     color: var(--text-faint);
     font-family: var(--font-mono);
@@ -293,8 +338,26 @@ const marks = [
     .row { grid-template-columns: 1fr; gap: 0.5rem; padding: 0.9rem 1rem; }
     .line { grid-column: 1; }
     .trimmed, .aside { display: none; }
+    .replay { display: none; }
     .mark-note { display: none; }
     .meta { display: none; }
     .wave { height: 44px; }
   }
 </style>
+
+<script>
+  // Progressive enhancement: without JS the trace plays once on load, as it
+  // always has, and the control stays hidden.
+  for (const button of document.querySelectorAll("[data-trace-replay]")) {
+    const trace = button.closest(".trace");
+    if (!(trace instanceof HTMLElement) || !(button instanceof HTMLElement)) continue;
+    button.hidden = false;
+    button.addEventListener("click", () => {
+      trace.classList.add("is-resetting");
+      // Read a layout property to flush the change before removing it, so the
+      // animations are genuinely restarted rather than coalesced away.
+      void trace.offsetWidth;
+      trace.classList.remove("is-resetting");
+    });
+  }
+</script>
