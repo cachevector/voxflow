@@ -12,3 +12,6 @@ src-tauri/gen/
 *.cer
 certificate-base64.txt
 AuthKey_*.p8
+
+# Benchmark recordings are local, not committed.
+fixtures/audio/

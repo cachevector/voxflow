@@ -1,0 +1,3 @@
+{"wav":"audio/001.wav","reference":"Deploy VoxFlow to Cloudflare.","dictionary_terms":["VoxFlow","Cloudflare"],"noisy":false,"locale":"en-US"}
+{"wav":"audio/002.wav","reference":"Can you check whether the cache is warm before we ship?","dictionary_terms":[],"noisy":false,"locale":"en-US"}
+{"wav":"audio/003.wav","reference":"Refactor the insert path so the clipboard is restored on failure too.","dictionary_terms":["clipboard"],"noisy":true,"locale":"en-US"}
