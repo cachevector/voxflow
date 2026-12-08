@@ -5,9 +5,6 @@ import General from "./pages/General";
 import Hotkey from "./pages/Hotkey";
 import Microphone from "./pages/Microphone";
 import Transcription from "./pages/Transcription";
-import AIRewrite from "./pages/AIRewrite";
-import Providers from "./pages/Providers";
-import CostControl from "./pages/CostControl";
 import PerAppProfiles from "./pages/PerAppProfiles";
 import Privacy from "./pages/Privacy";
 import Advanced from "./pages/Advanced";
@@ -21,12 +18,9 @@ const PAGES = [
   { id: "history", label: "History", Component: History },
   { id: "transcription", label: "Speech", Component: Transcription },
   { id: "dictionary", label: "Vocabulary", Component: Dictionary },
-  { id: "ai-rewrite", label: "AI Cleanup (Groq)", Component: AIRewrite },
-  { id: "providers", label: "Providers", Component: Providers },
-  { id: "cost-control", label: "Cost Control", Component: CostControl },
   { id: "per-app", label: "Per-App Profiles", Component: PerAppProfiles },
   { id: "privacy", label: "Privacy", Component: Privacy },
-  { id: "advanced", label: "Advanced", Component: Advanced },
+  { id: "advanced", label: "Diagnostics", Component: Advanced },
 ] as const;
 
 export default function App() {

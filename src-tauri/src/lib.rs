@@ -3,6 +3,7 @@ mod edit_learning;
 mod edit_learning_shortcuts;
 mod events;
 mod hotkey_listener;
+mod ipc;
 mod state;
 mod tray;
 mod windows;
@@ -37,12 +38,6 @@ pub fn run() {
             {
                 tracing::warn!("failed to synchronize launch-at-login setting: {e}");
             }
-            if let Some(legacy_key) = voxflow_config::legacy_plaintext_openai_key() {
-                if let Err(e) = voxflow_secrets::set_secret("transcription", &legacy_key) {
-                    tracing::warn!("failed to migrate legacy API key into keychain: {e}");
-                }
-            }
-
             let inserter = Arc::new(InsertionBridge::new(Box::new(
                 ClipboardPasteInserter::default(),
             )));
@@ -55,40 +50,79 @@ pub fn run() {
                 edit_learning_revision: std::sync::atomic::AtomicU64::new(0),
             });
 
-            if let Err(e) = engine.prewarm() {
-                tracing::warn!("prewarm failed (mic/model may download on first dictation): {e}");
+            engine.start_maintenance();
+            let needs_setup = !engine.get_settings().onboarding_complete;
+            if needs_setup {
+                windows::show_main(app.handle());
             }
+            let warm_engine = engine.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = warm_engine.prewarm() {
+                    tracing::warn!("Speech preparation failed: {error}");
+                }
+            });
 
             hotkey_listener::spawn(app.handle().clone());
             tray::build(app.handle())?;
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::settings::get_settings,
-            commands::settings::save_settings,
-            commands::secrets::set_provider_key,
-            commands::secrets::delete_provider_key,
-            commands::cost::get_cost_dashboard,
-            commands::history::list_history,
-            commands::history::export_history_json,
-            commands::history::export_history_csv,
-            commands::history::correct_history_entry,
-            commands::history::accept_vocabulary_suggestion,
-            commands::history::dismiss_vocabulary_suggestion,
-            commands::history::restore_vocabulary_suggestion,
-            commands::history::respond_to_edit_learning_suggestion,
-            commands::audio::list_audio_devices,
-            commands::permissions::get_permission_status,
-            commands::permissions::open_accessibility_settings,
-            commands::permissions::open_input_monitoring_settings,
-            commands::permissions::paste_text,
-            commands::permissions::whisper_model_ready,
-            commands::permissions::download_whisper_model,
-            commands::permissions::get_speech_capabilities,
-            commands::permissions::prepare_speech_models,
-            commands::permissions::complete_onboarding,
-        ])
+        .invoke_handler({
+            let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
+                Box::new(tauri::generate_handler![
+                    commands::settings::get_settings,
+                    commands::settings::save_settings,
+                    commands::history::list_history,
+                    commands::history::clear_history,
+                    commands::history::latest_result,
+                    commands::history::retry_last,
+                    commands::history::cancel_current,
+                    commands::history::overlay_frame_shown,
+                    commands::history::dismiss_latest_result,
+                    commands::history::diagnostics,
+                    commands::history::export_history_json,
+                    commands::history::export_history_csv,
+                    commands::history::correct_history_entry,
+                    commands::history::accept_vocabulary_suggestion,
+                    commands::history::dismiss_vocabulary_suggestion,
+                    commands::history::restore_vocabulary_suggestion,
+                    commands::history::respond_to_edit_learning_suggestion,
+                    commands::audio::list_audio_devices,
+                    commands::permissions::get_permission_status,
+                    commands::permissions::installed_models,
+                    commands::permissions::remove_model,
+                    commands::permissions::open_releases,
+                    commands::permissions::request_microphone,
+                    commands::permissions::practice_start,
+                    commands::permissions::practice_stop,
+                    commands::permissions::cancel_practice,
+                    commands::permissions::open_accessibility_settings,
+                    commands::permissions::open_input_monitoring_settings,
+                    commands::permissions::paste_text,
+                    commands::permissions::whisper_model_ready,
+                    commands::permissions::cancel_model_install,
+                    commands::permissions::get_speech_capabilities,
+                    commands::permissions::prepare_speech_models,
+                    commands::permissions::complete_onboarding,
+                ]);
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+                let window = invoke.message.webview();
+                let url = window.url().map(|url| url.to_string()).unwrap_or_default();
+                if !ipc::allowed(
+                    window.label(),
+                    invoke.message.command(),
+                    &url,
+                    cfg!(debug_assertions),
+                ) {
+                    invoke
+                        .resolver
+                        .reject("Command is not available to this window or origin");
+                    true
+                } else {
+                    handler(invoke)
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running voxflow");
 }

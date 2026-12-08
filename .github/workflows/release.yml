@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      readiness_report:
+        description: "Reviewed readiness JSON for this exact candidate commit"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,10 +20,16 @@ concurrency:
 
 jobs:
   macos:
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        if: runner.os == 'macOS'
+        with:
+          xcode-version: '26.0'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
       - uses: Swatinem/rust-cache@v2
       - uses: pnpm/action-setup@v4
         with:
@@ -29,13 +40,39 @@ jobs:
           cache: pnpm
       - name: Install CMake
         run: brew install cmake
-      - run: pnpm install
+      - name: Verify release evidence
+        env:
+          READINESS_REPORT: ${{ inputs.readiness_report }}
+        run: |
+          python3 -c 'import os,pathlib; pathlib.Path("/tmp/voxflow-readiness.json").write_text(os.environ.get("READINESS_REPORT", "{}"))'
+          python3 scripts/verify-readiness.py /tmp/voxflow-readiness.json
+      - run: pnpm install --frozen-lockfile
+      - name: Require distribution credentials
+        env:
+          SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          test -n "$CERTIFICATE"
+          test -n "$APPLE_ID"
+          test -n "$APPLE_PASSWORD"
+          test -n "$APPLE_TEAM_ID"
+          [[ "$SIGNING_IDENTITY" == "Developer ID Application:"* ]]
+      - name: Select compiled backend feature
+        id: build_args
+        run: |
+          python3 -c 'import json,os; engine=json.load(open("release/engine.json"))["engine"]; args="--target aarch64-apple-darwin --bundles dmg,app" + (" --features whisperkit" if engine == "whisperkit" else ""); open(os.environ["GITHUB_OUTPUT"], "a").write("args=" + args + "\n")'
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Release builds are ad-hoc signed until distribution signing and
-          # notarization credentials are configured for the repository.
-          APPLE_SIGNING_IDENTITY: "-"
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.run_number) }}
           releaseName: VoxFlow ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.run_number) }}
@@ -43,19 +80,25 @@ jobs:
             Download **VoxFlow-macos-arm64.dmg**, open it, and drag VoxFlow into Applications.
 
             First launch: grant Microphone and Accessibility, then hold Option+Ctrl and speak.
-          releaseDraft: false
+          releaseDraft: true
           prerelease: ${{ github.ref_type == 'tag' && contains(github.ref_name, '-') }}
-          args: --bundles dmg,app
+          args: ${{ steps.build_args.outputs.args }}
       - name: Attach stable DMG name
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          dmg=$(ls -1 target/release/bundle/dmg/VoxFlow_*.dmg | head -1)
+          app="target/aarch64-apple-darwin/release/bundle/macos/VoxFlow.app"
+          codesign --verify --deep --strict "$app"
+          spctl --assess --type execute "$app"
+          xcrun stapler validate "$app"
+          dmg=$(ls -1 target/aarch64-apple-darwin/release/bundle/dmg/VoxFlow_*.dmg | head -1)
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
           tag="${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.run_number) }}"
-          cp "$dmg" target/release/bundle/dmg/VoxFlow-macos-arm64.dmg
+          cp "$dmg" target/aarch64-apple-darwin/release/bundle/dmg/VoxFlow-macos-arm64.dmg
           if gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx 'VoxFlow-macos-arm64.dmg'; then
             echo "stable DMG already attached; leaving it in place"
           else
-            gh release upload "$tag" "target/release/bundle/dmg/VoxFlow-macos-arm64.dmg"
+            gh release upload "$tag" "target/aarch64-apple-darwin/release/bundle/dmg/VoxFlow-macos-arm64.dmg"
           fi

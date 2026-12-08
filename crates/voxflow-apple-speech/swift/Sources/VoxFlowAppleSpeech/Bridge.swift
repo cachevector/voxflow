@@ -13,6 +13,9 @@ private final class SpeechSession: @unchecked Sendable {
     private var analyzer: SpeechAnalyzer?
     private var inputBuilder: AsyncStream<AnalyzerInput>.Continuation?
     private var inputFormat: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var generation: UInt64 = 0
+    private var rejectedChunks = 0
     private var setupTask: Task<Void, Error>?
     private var resultsTask: Task<Void, Error>?
     private var queuedAudio: [Data] = []
@@ -34,20 +37,31 @@ private final class SpeechSession: @unchecked Sendable {
             confidenceValues = []
             queuedAudio = []
         }
-        setupTask = Task { try await self.setUp() }
+        let current = lock.withLock { generation }
+        let task = Task { try await self.setUp(generation: current) }
+        let accepted = lock.withLock { () -> Bool in
+            guard generation == current else { return false }
+            setupTask = task; return true
+        }
+        if !accepted { task.cancel() }
     }
 
-    private func setUp() async throws {
+    private func setUp(generation current: UInt64) async throws {
         guard let locale = await Self.resolveLocale(preferredLocale) else {
             throw NSError(domain: "VoxFlowAppleSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unsupported English locale"])
         }
+        let installed = await DictationTranscriber.installedLocales
+        guard installed.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) else {
+            throw NSError(domain: "VoxFlowAppleSpeech", code: 4, userInfo: [NSLocalizedDescriptionKey: "Install the Apple speech asset in Settings before using this engine"])
+        }
+        try Task.checkCancellation()
         var preset = DictationTranscriber.Preset.progressiveLongDictation
         preset.transcriptionOptions.insert(.punctuation)
         preset.reportingOptions.formUnion([.volatileResults, .alternativeTranscriptions, .frequentFinalization])
         preset.attributeOptions.insert(.transcriptionConfidence)
         let transcriber = DictationTranscriber(locale: locale, preset: preset)
         let context = AnalysisContext()
-        context.contextualStrings[.general] = Self.builtInVocabulary + vocabulary
+        context.contextualStrings[.general] = vocabulary
         let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .processLifetime)
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
         try await analyzer.setContext(context)
@@ -68,70 +82,73 @@ private final class SpeechSession: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "No compatible Apple speech audio format"]
             )
         }
-        resultsTask = Task {
+        let resultTask = Task {
             for try await result in transcriber.results {
-                self.record(result)
+                self.record(result, generation: current)
             }
         }
+        try Task.checkCancellation()
+        let sourceFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
+        guard let conversion = AVAudioConverter(from: sourceFormat, to: analyzerFormat) else {
+            throw NSError(domain: "VoxFlowAppleSpeech", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cannot convert microphone audio"])
+        }
+        let accepted = lock.withLock { () -> Bool in
+            guard generation == current else { return false }
+            self.analyzer = analyzer
+            self.resultsTask = resultTask
+            return true
+        }
+        guard accepted else { resultTask.cancel(); builder.finish(); await analyzer.cancelAndFinishNow(); return }
         try await analyzer.prepareToAnalyze(in: analyzerFormat)
         try await analyzer.start(inputSequence: inputSequence)
-        while true {
-            let queued = lock.withLock { () -> [Data]? in
-                guard !queuedAudio.isEmpty else {
-                    self.analyzer = analyzer
-                    self.inputBuilder = builder
-                    self.inputFormat = analyzerFormat
-                    self.localeIdentifier = locale.identifier(.bcp47)
-                    return nil
-                }
-                let value = queuedAudio
-                queuedAudio.removeAll(keepingCapacity: false)
-                return value
-            }
-            guard let queued else { break }
-            for data in queued {
-                if let input = Self.makeInput(data, format: analyzerFormat) {
-                    builder.yield(input)
-                }
-            }
+        try Task.checkCancellation()
+        let published = lock.withLock { () -> Bool in
+            guard generation == current else { return false }
+            self.inputBuilder = builder
+            self.inputFormat = analyzerFormat
+            self.converter = conversion
+            self.localeIdentifier = locale.identifier(.bcp47)
+            for data in queuedAudio { yieldLocked(data) }
+            queuedAudio.removeAll(keepingCapacity: false)
+            return true
         }
+        if !published { builder.finish(); await analyzer.cancelAndFinishNow() }
     }
 
     func push(_ samples: UnsafePointer<Int16>, count: Int) {
         guard count > 0 else { return }
         let data = Data(bytes: samples, count: count * MemoryLayout<Int16>.size)
-        let builder = lock.withLock { inputBuilder }
-        if builder == nil {
-            lock.withLock { queuedAudio.append(data) }
-        } else {
-            yield(data)
+        lock.withLock {
+            if inputBuilder == nil { queuedAudio.append(data) }
+            else { yieldLocked(data) }
         }
     }
 
-    private func yield(_ data: Data) {
-        let format = lock.withLock { inputFormat }
-        guard let format, let input = Self.makeInput(data, format: format) else { return }
-        lock.withLock { inputBuilder }?.yield(input)
-    }
-
-    private static func makeInput(_ data: Data, format: AVAudioFormat) -> AnalyzerInput? {
-        let sampleCount = data.count / MemoryLayout<Int16>.size
-        guard sampleCount > 0,
-              format.commonFormat == .pcmFormatInt16,
-              format.channelCount == 1,
-              format.sampleRate == 16_000,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)),
-              let destination = buffer.int16ChannelData?[0]
-        else { return nil }
-        buffer.frameLength = AVAudioFrameCount(sampleCount)
+    private func yieldLocked(_ data: Data) {
+        guard let format = inputFormat, let converter else { rejectedChunks += 1; return }
+        let count = data.count / MemoryLayout<Int16>.size
+        let sourceFormat = converter.inputFormat
+        guard count > 0,
+              let source = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(count)),
+              let destination = source.int16ChannelData?[0] else { rejectedChunks += 1; return }
+        source.frameLength = AVAudioFrameCount(count)
         data.withUnsafeBytes { bytes in
-            let source = bytes.bindMemory(to: Int16.self)
-            destination.update(from: source.baseAddress!, count: sampleCount)
+            destination.update(from: bytes.bindMemory(to: Int16.self).baseAddress!, count: count)
         }
-        return AnalyzerInput(buffer: buffer)
+        if sourceFormat == format { inputBuilder?.yield(AnalyzerInput(buffer: source)); return }
+        let capacity = AVAudioFrameCount(ceil(Double(count) * format.sampleRate / sourceFormat.sampleRate)) + 32
+        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { rejectedChunks += 1; return }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, state in
+            if supplied { state.pointee = .noDataNow; return nil }
+            supplied = true; state.pointee = .haveData; return source
+        }
+        if status == .error || error != nil { rejectedChunks += 1; return }
+        if output.frameLength > 0 { inputBuilder?.yield(AnalyzerInput(buffer: output)) }
     }
 
-    private func record(_ result: DictationTranscriber.Result) {
+    private func record(_ result: DictationTranscriber.Result, generation current: UInt64) {
         let text = String(result.text.characters)
         var confidences: [Double] = []
         for run in result.text.runs {
@@ -140,6 +157,7 @@ private final class SpeechSession: @unchecked Sendable {
             }
         }
         lock.withLock {
+            guard generation == current else { return }
             if result.isFinal {
                 if !finalizedTranscript.isEmpty && !text.hasPrefix(" ") { finalizedTranscript += " " }
                 finalizedTranscript += text
@@ -152,8 +170,21 @@ private final class SpeechSession: @unchecked Sendable {
     }
 
     func finish() async throws -> [String: Any] {
-        try await setupTask?.value
-        let (analyzer, builder, task) = lock.withLock { (self.analyzer, self.inputBuilder, self.resultsTask) }
+        let setup = lock.withLock { setupTask }
+        try await setup?.value
+        let (analyzer, builder, task) = lock.withLock { () -> (SpeechAnalyzer?, AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Error>?) in
+            if let converter, let format = inputFormat, converter.inputFormat != format {
+                for _ in 0..<8 {
+                    guard let tail = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else { rejectedChunks += 1; break }
+                    var error: NSError?
+                    let status = converter.convert(to: tail, error: &error) { _, state in state.pointee = .endOfStream; return nil }
+                    if error != nil || status == .error { rejectedChunks += 1; break }
+                    if tail.frameLength > 0 { inputBuilder?.yield(AnalyzerInput(buffer: tail)) }
+                    if status == .endOfStream || tail.frameLength == 0 { break }
+                }
+            }
+            return (self.analyzer, self.inputBuilder, self.resultsTask)
+        }
         builder?.finish()
         try await analyzer?.finalizeAndFinishThroughEndOfInput()
         try await task?.value
@@ -169,27 +200,23 @@ private final class SpeechSession: @unchecked Sendable {
                 "confidence": confidence,
                 "word_confidences": confidenceValues,
                 "fallback_reason": NSNull(),
-                "dropped_audio": false,
+                "dropped_audio": rejectedChunks > 0,
                 "timings": [:]
             ]
         }
     }
 
     func cancel() {
-        setupTask?.cancel()
-        resultsTask?.cancel()
-        let (analyzer, builder) = lock.withLock { () -> (SpeechAnalyzer?, AsyncStream<AnalyzerInput>.Continuation?) in
-            let values = (self.analyzer, self.inputBuilder)
-            self.analyzer = nil
-            self.inputBuilder = nil
-            self.inputFormat = nil
+        let (analyzer, builder, setup, results) = lock.withLock { () -> (SpeechAnalyzer?, AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Error>?, Task<Void, Error>?) in
+            generation &+= 1
+            let values = (self.analyzer, inputBuilder, setupTask, resultsTask)
+            self.analyzer = nil; inputBuilder = nil; setupTask = nil; resultsTask = nil
+            inputFormat = nil; converter = nil; rejectedChunks = 0
             queuedAudio.removeAll(keepingCapacity: false)
-            finalizedTranscript = ""
-            volatileTranscript = ""
-            confidenceValues = []
+            finalizedTranscript = ""; volatileTranscript = ""; confidenceValues = []
             return values
         }
-        builder?.finish()
+        setup?.cancel(); results?.cancel(); builder?.finish()
         if let analyzer { Task { await analyzer.cancelAndFinishNow() } }
     }
 
@@ -206,7 +233,7 @@ private final class SpeechSession: @unchecked Sendable {
             ?? supported.first
     }
 
-    static let builtInVocabulary = ["VoxFlow", "SwiftUI", "Tauri", "Rust", "Cargo", "GitHub", "TypeScript", "JavaScript", "React", "LeetCode", "Cloudflare", "WebRTC", "Whisper"]
+
 }
 
 private func jsonCString(_ value: Any) -> UnsafeMutablePointer<CChar>? {
@@ -268,20 +295,36 @@ public func capabilities(_ preferred: UnsafePointer<CChar>, _ context: UnsafeMut
     Task {
         let supported = await DictationTranscriber.supportedLocales.filter { $0.identifier(.bcp47).lowercased().hasPrefix("en-") }.map { $0.identifier(.bcp47) }.sorted()
         let installed = await DictationTranscriber.installedLocales.filter { $0.identifier(.bcp47).lowercased().hasPrefix("en-") }.map { $0.identifier(.bcp47) }.sorted()
-        let selected = await SpeechSession.resolveLocale(requested)?.identifier(.bcp47) ?? "en-US"
-        callback(context, jsonCString(["available": true, "selected_locale": selected, "supported_english_locales": supported, "installed_locales": installed, "downloadable_locales": supported.filter { !installed.contains($0) }]))
+        let resolved = await SpeechSession.resolveLocale(requested)
+        let selected = resolved?.identifier(.bcp47) ?? "en-US"
+        callback(context, jsonCString(["available": resolved != nil && !supported.isEmpty, "selected_locale": selected, "supported_english_locales": supported, "installed_locales": installed, "downloadable_locales": supported.filter { !installed.contains($0) }]))
     }
+}
+
+private let assetLock = NSLock()
+private var assetTask: Task<Void, Never>?
+private var cancelAssetProgress: (() -> Void)?
+private var assetGeneration: UInt64 = 0
+@_cdecl("vf_cancel_asset_preparation")
+public func cancelAssetPreparation() {
+    let (task, cancel) = assetLock.withLock { (assetTask, cancelAssetProgress) }
+    task?.cancel(); cancel?()
 }
 
 @_cdecl("vf_apple_speech_prepare")
 public func prepare(_ locale: UnsafePointer<CChar>, _ progressContext: UnsafeMutableRawPointer?, _ progress: @escaping ProgressCallback, _ completionContext: UnsafeMutableRawPointer?, _ completion: @escaping JSONCallback) {
     guard #available(macOS 26, *) else { completion(completionContext, jsonCString(["ok": false, "error": "unavailable"])); return }
     let preferred = String(cString: locale)
-    Task {
+    let current = assetLock.withLock { () -> UInt64 in assetGeneration &+= 1; return assetGeneration }
+    let task = Task {
+        defer { assetLock.withLock { if assetGeneration == current { assetTask = nil; cancelAssetProgress = nil } } }
         do {
+            try Task.checkCancellation()
             guard let selected = await SpeechSession.resolveLocale(preferred) else { throw NSError(domain: "VoxFlowAppleSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unsupported locale"]) }
             let transcriber = DictationTranscriber(locale: selected, preset: .progressiveLongDictation)
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                try Task.checkCancellation()
+                assetLock.withLock { cancelAssetProgress = { request.progress.cancel() } }
                 let reporter = Task {
                     while !Task.isCancelled && !request.progress.isFinished {
                         progress(progressContext, request.progress.fractionCompleted)
@@ -303,7 +346,90 @@ public func prepare(_ locale: UnsafePointer<CChar>, _ progressContext: UnsafeMut
             completion(completionContext, jsonCString(["ok": true]))
         } catch { completion(completionContext, jsonCString(["ok": false, "error": error.localizedDescription])) }
     }
+    assetLock.withLock { if assetGeneration == current { assetTask = task } }
+
 }
 
 @_cdecl("vf_apple_speech_free_string")
 public func freeString(_ value: UnsafeMutablePointer<CChar>?) { free(value) }
+
+import AppKit
+import ApplicationServices
+import Carbon
+
+private func onMain<T>(_ body: () -> T) -> T {
+    if Thread.isMainThread { return body() }
+    return DispatchQueue.main.sync(execute: body)
+}
+private func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+    return value
+}
+@_cdecl("vf_microphone_authorization")
+public func microphoneAuthorization() -> Int32 {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .notDetermined: return 0
+    case .authorized: return 1
+    case .denied: return 2
+    case .restricted: return 3
+    @unknown default: return 3
+    }
+}
+@_cdecl("vf_request_microphone")
+public func requestMicrophone() { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
+
+@_cdecl("vf_focus_snapshot")
+public func focusSnapshot() -> UnsafeMutablePointer<CChar>? {
+    onMain {
+        let app = NSWorkspace.shared.frontmostApplication
+        let focused = axValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute) as! AXUIElement?
+        let application = app.map { AXUIElementCreateApplication($0.processIdentifier) }
+        let window = application.flatMap { axValue($0, kAXFocusedWindowAttribute) }
+        let role = focused.flatMap { axValue($0, kAXRoleAttribute) as? String } ?? ""
+        let subrole = focused.flatMap { axValue($0, kAXSubroleAttribute) as? String } ?? ""
+        let secure = IsSecureEventInputEnabled() || subrole == "AXSecureTextField"
+        let terminal = ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty"].contains(app?.bundleIdentifier ?? "")
+        var range = CFRange(location: 0, length: 0)
+        var selectionKnown = false
+        var before: String?
+        if !secure, let focused, let raw = axValue(focused, kAXSelectedTextRangeAttribute), CFGetTypeID(raw) == AXValueGetTypeID() {
+            selectionKnown = AXValueGetValue(raw as! AXValue, .cfRange, &range)
+            if selectionKnown && range.location > 0 {
+                var preceding = CFRange(location: max(0, range.location - 2), length: min(2, range.location))
+                if let parameter = AXValueCreate(.cfRange, &preceding) {
+                    var text: CFTypeRef?
+                    if AXUIElementCopyParameterizedAttributeValue(focused, kAXStringForRangeParameterizedAttribute as CFString, parameter, &text) == .success { before = text as? String }
+                }
+            } else if selectionKnown { before = "" }
+        }
+        return jsonCString([
+            "bundle_id": app?.bundleIdentifier ?? "", "pid": app?.processIdentifier ?? 0,
+            "window": window.map { UInt(CFHash($0)) } ?? 0, "element": focused.map { UInt(CFHash($0)) } ?? 0,
+            "secure": secure, "editable": terminal || ["AXTextField", "AXTextArea", "AXComboBox"].contains(role),
+            "selection_location": selectionKnown ? range.location as Any : NSNull(),
+            "selection_length": selectionKnown ? range.length as Any : NSNull(),
+            "before_cursor": before.map { $0 as Any } ?? NSNull()
+        ])
+    }
+}
+@_cdecl("vf_paste_text")
+public func pasteText(_ text: UnsafePointer<CChar>, _ restore: Int32) -> Int32 {
+    let value = String(cString: text)
+    return onMain { ClipboardSession.shared.paste(value, restore: restore != 0) ? 0 : -1 }
+}
+@_cdecl("vf_focused_range")
+public func focusedRange(_ location: Int64, _ length: Int64) -> UnsafeMutablePointer<CChar>? {
+    onMain {
+        guard location >= 0, length > 0, length <= 512, !IsSecureEventInputEnabled(),
+              let raw = axValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute) else { return nil }
+        let focused = raw as! AXUIElement
+        guard (axValue(focused, kAXSubroleAttribute) as? String) != "AXSecureTextField" else { return nil }
+        var range = CFRange(location: Int(location), length: Int(length))
+        guard let parameter = AXValueCreate(.cfRange, &range) else { return nil }
+        var result: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(focused, kAXStringForRangeParameterizedAttribute as CFString, parameter, &result) == .success,
+              let text = result as? String else { return nil }
+        return jsonCString(["text": text])
+    }
+}

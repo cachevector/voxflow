@@ -1,3 +1,5 @@
+> Superseded on 8 December 2026 by [production readiness](production-readiness.md), [architecture](architecture.md), and the current website source. The historical handoff below describes an earlier implementation. Current scope is US English (`en-US`), strictly local inference, no cloud rewrite, explicit model preparation, and optional history off by default. Engine selection and speed/accuracy claims require measured qualification; confidence-triggered second passes and the earlier acceptance corpus do not apply.
+
 # VoxFlow Website Agent Handoff
 
 Last updated: 11 September 2026

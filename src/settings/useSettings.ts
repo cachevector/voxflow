@@ -19,7 +19,7 @@ export function useSettings() {
   }, []);
 
   const save = useCallback(async () => {
-    if (!settings) return;
+    if (!settings || saving) return;
     setSaving(true);
     setError(null);
     try {
@@ -29,7 +29,7 @@ export function useSettings() {
     } finally {
       setSaving(false);
     }
-  }, [settings]);
+  }, [settings, saving]);
 
   return { settings, update, save, saving, error };
 }

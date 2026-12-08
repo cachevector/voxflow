@@ -1,164 +1,34 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
-import DictationTrace from "../components/DictationTrace.astro";
 import { SITE, withBase } from "../site";
 
 // The pipeline is a genuine ordered sequence — the stages are numbered because
 // order is information here, not decoration.
 const stages = [
-  {
-    n: "01",
-    title: "Hold the keys",
-    body: "Hold Option+Ctrl anywhere in macOS. A small pill fades in at the bottom of the screen. Nothing takes focus, nothing covers what you were reading.",
-    meta: "CGEventTap · no letter-key shortcut to collide with",
-  },
-  {
-    n: "02",
-    title: "Speak",
-    body: "Audio is captured through CoreAudio and gated by a voice activity detector, so the silence at either end never reaches the model.",
-    meta: "CPAL capture · WebRTC VAD",
-  },
-  {
-    n: "03",
-    title: "Apple Speech, on device",
-    body: "Transcription runs on your Mac through Apple's SpeechAnalyzer. When it comes back unsure, the audio is re-run through local Whisper with Metal acceleration. Either way it does not leave the machine — the fallback model downloads once, on first use.",
-    meta: "SpeechAnalyzer · whisper-rs fallback · Metal",
-  },
-  {
-    n: "04",
-    title: "An AI pass cleans it up",
-    body: "The raw transcript goes through a rewrite pass that drops fillers, fixes grammar, and returns a sentence you would have typed. On by default, not a paid add-on.",
-    meta: "Groq, OpenAI, or your own endpoint",
-  },
-  {
-    n: "05",
-    title: "It lands at your cursor",
-    body: "The finished text is pasted into whatever app had focus — editor, terminal, browser, chat. VoxFlow puts the text on the clipboard, sends Cmd+V, and then puts your old clipboard back.",
-    meta: "Clipboard paste · SQLite history, 30 days by default",
-  },
+  { n: "01", title: "Hold the keys", body: "Hold Option+Control, or choose Fn. Toggle recording is also available.", meta: "macOS global hotkey" },
+  { n: "02", title: "Speak", body: "Microphone input runs while recording. Audio is processed in memory.", meta: "Recording-only capture" },
+  { n: "03", title: "Transcribe on your Mac", body: "Local speech recognition needs no cloud account. Install the model explicitly during setup.", meta: "Apple Speech and local Whisper evaluation" },
+  { n: "04", title: "Preserve your words", body: "Confirmed vocabulary corrections fix names and spelling without a generative rewrite.", meta: "Faithful dictation" },
+  { n: "05", title: "Deliver safely", body: "Paste into the original field, or recover the result if focus changes. Your newer clipboard copies take precedence.", meta: "History off by default" },
 ];
-
 const features = [
-  {
-    title: "Stays out of the way",
-    body: "One pill at the bottom of the screen while you talk, and nothing else. No window opens, no focus is stolen, no modal interrupts you.",
-  },
-  {
-    title: "Built to stay out of the latency budget",
-    body: "VoxFlow targets an 80 ms pill and text inside 1.5 s for a short phrase. The hot path is Rust; the interface only renders.",
-  },
-  {
-    title: "Your audio stays home",
-    body: "Apple Speech runs on device, with local Whisper as an automatic confidence fallback. Only eligible transcript text can reach an optional rewrite provider.",
-  },
-  {
-    title: "Works where you write",
-    body: "Insertion is system-wide, so the same hotkey works in Cursor, VS Code, Slack, Gmail, Notion, Obsidian, browsers, and terminals — anywhere Cmd+V works.",
-  },
-  {
-    title: "Keys live in the Keychain",
-    body: "Provider keys are stored through the macOS Keychain, never in a plaintext settings file. Local history is a SQLite file you own.",
-  },
-  {
-    title: "Different voice per app",
-    body: "Per-app profiles pick the output mode for whatever has focus — Markdown in Obsidian, Terminal-safe in iTerm, Code-preserve in Cursor, Email in Mail.",
-  },
-  {
-    title: "Learns the words you use",
-    body: "Add preferred spellings and VoxFlow biases both speech engines toward them, so it writes handoff instead of hand of. Fix a word by hand and it offers to remember it.",
-  },
-  {
-    title: "Spends the expensive model only when it matters",
-    body: "Hybrid routing keeps short, clean audio on the cheap model and sends anything long or noisy to the accurate one, then drops to the cheap tier once you hit your cap.",
-  },
-  {
-    title: "Costs you can see",
-    body: "VoxFlow tracks what each dictation costs, projects the month, and warns you at 50, 80, and 100 percent of a cap you set.",
-  },
+  { title: "Offline dictation", body: "No cloud inference, provider keys, account, or telemetry. Model installation is a separate setup operation." },
+  { title: "Your vocabulary", body: "Whole-word corrections preserve canonical spellings without cascading replacements." },
+  { title: "Recoverable results", body: "Recover the latest transcript in memory, or opt into local history with retention and deletion controls." },
+  { title: "Literal output", body: "Terminal and code profiles preserve capitalization and punctuation instead of rewriting commands." },
+  { title: "A visible microphone state", body: "The overlay distinguishes waiting for input from receiving a signal. Bluetooth input may need time to start." },
+  { title: "Measured release gates", body: "The next production release requires real US English evaluation, M1/8 GB validation, and signed installation checks. Targets are not measured claims." },
 ];
 
 // Captured from the shipping settings UI. Dimensions are the real intrinsic
 // sizes so the browser reserves the space and nothing shifts on load.
-const shots = [
-  {
-    src: "/shots/vocabulary.png",
-    w: 1200,
-    h: 786,
-    title: "Teach it your vocabulary",
-    body: "Preferred spellings bias Apple Speech and Whisper alike; a replacement fixes a specific mishear after the fact.",
-  },
-  {
-    src: "/shots/cost.png",
-    w: 1200,
-    h: 504,
-    title: "Watch what it costs",
-    body: "Minutes, spend, and a projection for the month, against a cap you set.",
-  },
-  {
-    src: "/shots/history.png",
-    w: 1200,
-    h: 775,
-    title: "Every dictation, kept locally",
-    body: "Copy it, paste it again, or correct it — and a correction can teach the vocabulary.",
-  },
-  {
-    src: "/shots/privacy.png",
-    w: 1200,
-    h: 659,
-    title: "Privacy you can inspect",
-    body: "Audio is never written to disk, history expires on a schedule, and password managers are blocked outright.",
-  },
-];
-
-const providers = [
-  {
-    name: "Fully local",
-    cost: "$0",
-    unit: "per month",
-    body: "Apple Speech with local Whisper fallback, cleanup off. Nothing leaves the machine.",
-    accent: false,
-  },
-  {
-    name: "Local + cloud rewrite",
-    cost: "cents",
-    unit: "per month",
-    body: "On-device transcription, with Groq handling only adaptive cleanup on short text.",
-    accent: true,
-  },
-  {
-    name: "Your own server",
-    cost: "$0",
-    unit: "marginal",
-    body: "Point VoxFlow at any OpenAI-compatible server you run — a home box over Tailscale, say.",
-    accent: false,
-  },
-];
-
+const shots: { src: string; w: number; h: number; title: string; body: string }[] = [];
+const providers = [{ name: "On your Mac", cost: "$0", unit: "no subscription", body: "Local dictation, vocabulary, optional history, and recovery. No remote rewrite service.", accent: false }];
 const faqs = [
-  {
-    q: "Does my voice get sent to the cloud?",
-    a: "No. Transcription runs on your Mac — Apple\u2019s SpeechAnalyzer first, and local Whisper when it is unsure. The Whisper fallback model is downloaded once, on first use. Only the resulting text can reach a rewrite provider, and you can turn the rewrite pass off to keep everything on device.",
-  },
-  {
-    q: "Is VoxFlow a subscription?",
-    a: "No. The app is free. There is no VoxFlow subscription and no account. If you send the rewrite pass to Groq or OpenAI, you pay that provider directly for what you use.",
-  },
-  {
-    q: "Which apps does it work in?",
-    a: "Any app that accepts text. VoxFlow copies the result to the clipboard and sends Cmd+V, then restores what you had on the clipboard before — so it works in editors, terminals, browsers, chat apps, and email. Accessibility permission is what lets VoxFlow watch for the hotkey.",
-  },
-  {
-    q: "What is the hotkey?",
-    a: "Option+Ctrl by default, held or toggled. It uses a CGEventTap rather than a letter-key global shortcut, so it does not collide with shortcuts inside the app you are using.",
-  },
-  {
-    q: "Which platforms are supported?",
-    a: "macOS 26 or later on Apple Silicon.",
-  },
-  {
-    q: "How is this different from Wispr Flow?",
-    a: "Same idea, different economics. VoxFlow is free. Transcription stays on your Mac, keys live in the Keychain, and you pay a provider only if you choose to. Wispr Flow charges a monthly subscription for the minutes.",
-  },
+  { q: "Does speech leave the Mac?", a: "The app processes audio locally. Dictation has no cloud endpoint or telemetry. Network access is limited to explicitly requested model installation." },
+  { q: "Is there a subscription?", a: "No. VoxFlow is free and MIT licensed. No provider key is needed." },
+  { q: "Which platforms are supported?", a: "Apple Silicon Macs running macOS 26 or later. The production hardware floor is M1 with 8 GB RAM." },
+  { q: "Is the next release production-qualified?", a: "Not yet. Real US English evaluation, engine selection, hardware validation, and release-candidate testing must pass before production promotion." },
 ];
 
 const schema = [
@@ -174,22 +44,12 @@ const schema = [
     softwareVersion: "0.1.0-alpha.3",
     license: "https://opensource.org/licenses/MIT",
     downloadUrl: SITE.download,
-    featureList: [
-      "System-wide voice dictation with a global hotkey",
-      "On-device Apple Speech with Metal-accelerated Whisper fallback",
-      "AI rewrite pass that cleans up filler words and grammar",
-      "Bring your own provider key, or self-host",
-      "Per-app output profiles, including Markdown, Terminal-safe, and Code-preserve",
-      "Hybrid model routing between a cheap and an accurate tier",
-      "Custom vocabulary that biases both speech engines and learns from your corrections",
-      "Local SQLite transcript history",
-      "Per-dictation cost tracking with monthly caps",
-    ],
+    featureList: ["Offline dictation", "Custom vocabulary", "Optional local history", "Focus-checked delivery"],
     offers: {
       "@type": "Offer",
       price: "0",
       priceCurrency: "USD",
-      description: "Free and MIT licensed. No VoxFlow subscription. Bring your own provider key if you want a rewrite pass.",
+      description: "Free and MIT licensed. No account, provider key, or subscription.",
     },
     author: { "@type": "Organization", name: SITE.studio, url: SITE.studioUrl },
   },
@@ -206,7 +66,7 @@ const schema = [
 ---
 
 <BaseLayout
-  title="VoxFlow — Voice dictation for macOS that runs on your own key"
+  title="VoxFlow — Offline voice dictation for macOS"
   description={SITE.description}
   bare
   schema={schema}
@@ -214,22 +74,21 @@ const schema = [
   <!-- ── Hero ─────────────────────────────────────────── -->
   <section class="hero">
     <div class="wrap">
-      <p class="eyebrow">Dictation for macOS · MIT licensed · bring your own key</p>
+      <p class="eyebrow">Dictation for macOS · MIT licensed · offline dictation</p>
       <h1>Speak anywhere.<br /><em>VoxFlow writes it for you.</em></h1>
       <p class="lede">
-        Hold <kbd>⌥</kbd> <kbd>⌃</kbd>, say the thing, let go. Apple Speech transcribes it on your
-        Mac, an AI pass turns the rambling into a sentence, and the text lands at your cursor
-        in whatever app you were already in.
+        Hold <kbd>⌥</kbd> <kbd>⌃</kbd>, speak, and release. Your words are transcribed on your Mac,
+        corrected with your vocabulary, and delivered to the original focused field.
       </p>
       <div class="cta-row">
         <a class="btn btn--primary" href={SITE.download} rel="noopener">Download for macOS</a>
         <a class="btn" href={withBase("/docs/install")}>Install guide</a>
       </div>
       <p class="note">
-        macOS 26+ · Apple Silicon · open the DMG, drag to Applications
+        macOS 26+ · Apple Silicon · production qualification in progress
       </p>
 
-      <DictationTrace />
+      <p class="note">The next release is undergoing real US English and hardware validation. Performance targets are not yet qualified results.</p>
     </div>
   </section>
 
@@ -290,21 +149,6 @@ const schema = [
         </p>
       </header>
 
-      <figure class="shot shot--lead">
-        <img
-          src={withBase("/shots/per-app.png")}
-          width="1200"
-          height="1139"
-          loading="lazy"
-          decoding="async"
-          alt="Per-App Profiles in VoxFlow settings: Cursor set to Code-preserve, iTerm to Terminal-safe with cloud disabled, Obsidian to Markdown, and Mail to Email."
-        />
-        <figcaption>
-          <strong>A different voice per app.</strong> Code-preserve in Cursor, Terminal-safe in
-          iTerm with the cloud switched off entirely, Markdown in Obsidian, Email in Mail.
-        </figcaption>
-      </figure>
-
       <div class="shot-grid">
         {shots.map((sh) => (
           <figure class="shot">
@@ -327,12 +171,11 @@ const schema = [
   <section id="byok" class="band">
     <div class="wrap">
       <header class="section-head">
-        <p class="eyebrow">Bring your own key</p>
-        <h2>Pick where the work happens.</h2>
+        <p class="eyebrow">Offline by design</p>
+        <h2>The work happens on your Mac.</h2>
         <p class="section-sub">
-          Transcription is local by default. The rewrite pass talks to any OpenAI-compatible
-          endpoint, so you can route it to Groq, to OpenAI, to a machine in your own house, or
-          turn it off entirely.
+          Model installation is explicit. Everyday dictation has no cloud service,
+          subscription, account, or provider key.
         </p>
       </header>
       <div class="providers">
@@ -345,9 +188,7 @@ const schema = [
         ))}
       </div>
       <p class="fineprint">
-        Costs depend on your own provider and usage. VoxFlow tracks each dictation and
-        projects your month so nothing arrives as a surprise. See
-        <a href={withBase("/docs/providers")}>provider keys</a> for setup.
+        See <a href={withBase("/docs/providers")}>offline operation</a> for setup and storage details.
       </p>
     </div>
   </section>
@@ -361,9 +202,9 @@ const schema = [
       </div>
       <ul class="checks">
         <li>Audio is transcribed on device by Apple Speech or local Whisper — no upload, no account, no transcript telemetry.</li>
-        <li>Provider keys are stored in the macOS Keychain, not in a settings file.</li>
+        <li>The microphone runs only while recording.</li>
         <li>Transcript history is a local SQLite database you can read or delete yourself.</li>
-        <li>Turn the rewrite pass off and VoxFlow makes no network calls at all.</li>
+        <li>Model installation is explicit; dictation has no network endpoint.</li>
         <li>The whole thing is MIT licensed, so you can read every line before trusting it.</li>
       </ul>
     </div>
@@ -376,8 +217,7 @@ const schema = [
         <p class="eyebrow">Pricing</p>
         <h2>The app is free.</h2>
         <p class="section-sub">
-          Never for the minutes. No account. MIT licensed. You only pay a provider
-          if you turn the rewrite pass on and point it at one.
+          No account, usage cap, provider key, or subscription. MIT licensed.
         </p>
       </header>
 
@@ -388,15 +228,13 @@ const schema = [
         <article>
           <h3>Included</h3>
           <p>
-            Local Whisper, the hotkey, the overlay, rewrite, history, as many
-            providers as you want. The whole app.
+            Local dictation, vocabulary corrections, recovery, and optional local history.
           </p>
         </article>
         <article>
-          <h3>You may still pay</h3>
+          <h3>Runs on your hardware</h3>
           <p>
-            Only Groq, OpenAI, or a server you run, and only if you send text
-            there. Turn rewrite off and nothing leaves the machine.
+            Model storage and inference use your own Mac. No remote speech or rewrite service is required.
           </p>
         </article>
       </div>

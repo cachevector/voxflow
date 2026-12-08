@@ -34,6 +34,8 @@ pub enum InsertError {
     EmptyText,
 }
 
+// async-trait adds must_use to an already must-use boxed Future.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait TextInserter: Send + Sync {
     async fn insert(

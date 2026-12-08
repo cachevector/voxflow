@@ -12,9 +12,12 @@ use voxflow_insert::InsertionBridge;
 use voxflow_whisper::WhisperEngine;
 
 pub struct DictationEngine {
+    ready: std::sync::atomic::AtomicBool,
     runtime: Runtime,
     pipeline: Arc<RwLock<DictationPipeline>>,
     last_event: Mutex<Option<StateEvent>>,
+    retry: Arc<Mutex<Option<(std::time::Instant, DictationPipeline)>>>,
+    active_jobs: Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
 }
 
 impl DictationEngine {
@@ -31,9 +34,12 @@ impl DictationEngine {
         let whisper = Arc::new(WhisperEngine::new(model_id));
         let pipeline = DictationPipeline::new(settings, inserter, whisper)?;
         Ok(Self {
+            ready: std::sync::atomic::AtomicBool::new(false),
             runtime,
             pipeline: Arc::new(RwLock::new(pipeline)),
             last_event: Mutex::new(None),
+            retry: Arc::new(Mutex::new(None)),
+            active_jobs: Mutex::new(Vec::new()),
         })
     }
 
@@ -45,13 +51,64 @@ impl DictationEngine {
     }
 
     pub fn prewarm(&self) -> Result<()> {
-        self.block_on(async { self.pipeline.write().await.prewarm().await })
+        let result = self.block_on(async {
+            let (settings, whisper) = {
+                let pipeline = self.pipeline.read().await;
+                (pipeline.settings().await, pipeline.whisper_handle())
+            };
+            if settings.speech.engine == voxflow_config::TranscriptionEnginePreference::WhisperKit {
+                #[cfg(all(feature = "whisperkit", target_os = "macos"))]
+                {
+                    voxflow_apple_speech::whisperkit::prepare(
+                        &settings.speech.whisperkit_model_id,
+                        false,
+                    )
+                    .await?;
+                    self.pipeline
+                        .write()
+                        .await
+                        .set_whisperkit_ready(settings.speech.whisperkit_model_id);
+                }
+                #[cfg(not(all(feature = "whisperkit", target_os = "macos")))]
+                anyhow::bail!("This build does not include WhisperKit");
+            } else if settings.speech.engine != voxflow_config::TranscriptionEnginePreference::Apple
+                && settings.speech.prewarm_on_launch
+            {
+                whisper.prewarm().await?;
+            }
+            Ok(())
+        });
+        self.ready
+            .store(result.is_ok(), std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    pub fn start_practice(&self) -> StateEvent {
+        if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return StateEvent::new(
+                DictationState::Error,
+                Some(
+                    "Prepare the speech model in Settings, or wait for it to finish loading".into(),
+                ),
+            );
+        }
+        let focus = voxflow_apple_speech::capture_focus();
+        self.block_on(async { self.pipeline.write().await.start_practice(focus).await })
     }
 
     pub fn on_hotkey_down(&self) -> StateEvent {
+        if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return StateEvent::new(
+                DictationState::Error,
+                Some(
+                    "Prepare the speech model in Settings, or wait for it to finish loading".into(),
+                ),
+            );
+        }
+        let focus = voxflow_apple_speech::capture_focus();
         self.block_on(async {
             let mut p = self.pipeline.write().await;
-            let event = p.start_listening().await;
+            let event = p.start_listening(focus).await;
             *self.last_event.lock() = Some(event.clone());
             event
         })
@@ -69,14 +126,87 @@ impl DictationEngine {
     where
         F: FnOnce() + Send + 'static,
     {
+        let job = self.finish_recording();
+        self.process_recording(job, active_app_id, on_insertion_complete)
+    }
+
+    pub fn finish_recording(&self) -> DictationPipeline {
+        let job = self.block_on(async { self.pipeline.write().await.detach_recording().await });
+        let mut active = self.active_jobs.lock();
+        active.retain(|job| job.strong_count() > 0);
+        active.push(Arc::downgrade(&job.cancelled));
+        job
+    }
+
+    pub fn process_recording<F>(
+        &self,
+        mut job: DictationPipeline,
+        active_app_id: Option<String>,
+        on_insertion_complete: F,
+    ) -> Result<DictationResult>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         self.block_on(async {
-            let mut p = self.pipeline.write().await;
-            let (event, result) = p
+            let outcome = job
                 .stop_and_process_with_completion(active_app_id, on_insertion_complete)
-                .await?;
+                .await;
+            let latest = job.latest_result();
+            if latest.is_some() {
+                self.pipeline.write().await.set_latest_result(latest);
+            }
+            let (event, result) = outcome?;
+            if result.state == DictationState::Error && job.can_retry() {
+                let at = std::time::Instant::now();
+                *self.retry.lock() = Some((at, job));
+                let retry = self.retry.clone();
+                self.runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                    let mut pending = retry.lock();
+                    if pending.as_ref().is_some_and(|(created, _)| *created == at) {
+                        *pending = None;
+                    }
+                });
+            }
             *self.last_event.lock() = Some(event);
             Ok(result)
         })
+    }
+
+    pub fn cancel_current(&self) {
+        if self.current_state() == DictationState::Listening {
+            self.cancel_listening();
+            return;
+        }
+        if let Some(token) = self
+            .active_jobs
+            .lock()
+            .iter()
+            .rev()
+            .find_map(|job| job.upgrade())
+        {
+            token.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.cancel_listening();
+    }
+
+    pub fn take_retry_job(&self) -> Result<DictationPipeline> {
+        let (created, mut job) = self
+            .retry
+            .lock()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("No recording available to retry"))?;
+        anyhow::ensure!(
+            created.elapsed().as_secs() < 300,
+            "The retained recording expired"
+        );
+        self.block_on(job.prepare_retry())?;
+        self.active_jobs.lock().push(Arc::downgrade(&job.cancelled));
+        Ok(job)
+    }
+
+    pub fn cancel_practice(&self) {
+        self.block_on(async { self.pipeline.write().await.cancel_practice() })
     }
 
     pub fn cancel_listening(&self) {
@@ -85,6 +215,14 @@ impl DictationEngine {
 
     /// Snapshot of the current mic input level (0.0..1.0) for the live overlay
     /// waveform. Cheap enough to poll at frame rate while listening.
+    pub fn mark_bar_shown(&self) {
+        self.block_on(async { self.pipeline.write().await.mark_bar_shown() })
+    }
+
+    pub fn input_status(&self) -> (bool, bool) {
+        self.block_on(async { self.pipeline.read().await.input_status() })
+    }
+
     pub fn current_input_level(&self) -> f32 {
         self.block_on(async { self.pipeline.read().await.current_level() })
     }
@@ -102,15 +240,62 @@ impl DictationEngine {
     }
 
     pub fn save_settings(&self, settings: Settings) -> Result<()> {
-        self.block_on(async { self.pipeline.write().await.update_settings(settings).await })
+        self.block_on(async {
+            let actual = self.pipeline.read().await.actual_model();
+            let prepared = if settings.speech.fallback_model_id != actual
+                && voxflow_whisper::model_exists(&settings.speech.fallback_model_id)
+            {
+                let engine = Arc::new(WhisperEngine::new(
+                    settings.speech.fallback_model_id.clone(),
+                ));
+                engine.prewarm().await?;
+                Some(engine)
+            } else {
+                None
+            };
+            let mut pipeline = self.pipeline.write().await;
+            pipeline.update_settings(settings).await?;
+            if let Some(engine) = prepared {
+                pipeline.replace_whisper(engine);
+            }
+            Ok(())
+        })
     }
 
-    pub fn cost_dashboard(&self) -> voxflow_cost::CostDashboard {
-        self.block_on(async {
-            let p = self.pipeline.read().await;
-            let settings = p.settings().await;
-            p.cost_dashboard(&settings)
-        })
+    pub fn actual_model(&self) -> String {
+        self.block_on(async { self.pipeline.read().await.actual_model() })
+    }
+    pub fn has_active_jobs(&self) -> bool {
+        self.active_jobs
+            .lock()
+            .iter()
+            .any(|job| job.strong_count() > 0)
+    }
+
+    pub fn model_loaded(&self) -> bool {
+        self.block_on(async { self.pipeline.read().await.model_loaded().await })
+    }
+    pub fn start_maintenance(&self) {
+        let pipeline = self.pipeline.clone();
+        self.runtime.spawn(async move {
+            loop {
+                if let Err(error) = pipeline.read().await.maintain_history().await {
+                    tracing::warn!("History retention failed: {error}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
+    }
+
+    pub fn latest_result(&self) -> Option<String> {
+        self.block_on(async { self.pipeline.read().await.latest_result() })
+    }
+    pub fn dismiss_latest_result(&self) {
+        *self.retry.lock() = None;
+        self.block_on(async { self.pipeline.write().await.dismiss_latest_result() })
+    }
+    pub fn clear_history(&self) -> Result<()> {
+        self.block_on(async { self.pipeline.read().await.clear_history() })
     }
 
     pub fn list_history(&self, limit: u32) -> Result<Vec<voxflow_history::HistoryEntry>> {
@@ -201,6 +386,10 @@ impl DictationEngine {
     }
 
     pub fn activate_fallback_model(&self) -> Result<()> {
-        self.block_on(async { self.pipeline.write().await.activate_fallback_model().await })
+        let result =
+            self.block_on(async { self.pipeline.write().await.activate_fallback_model().await });
+        self.ready
+            .store(result.is_ok(), std::sync::atomic::Ordering::Release);
+        result
     }
 }

@@ -14,6 +14,10 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+default = []
+whisperkit = ["voxflow-core/whisperkit", "voxflow-apple-speech/whisperkit"]
+
 [dependencies]
 anyhow.workspace = true
 parking_lot.workspace = true
@@ -35,16 +39,11 @@ tauri-plugin-store = "2"
 voxflow-audio.workspace = true
 voxflow-config.workspace = true
 voxflow-core.workspace = true
-voxflow-cost.workspace = true
 voxflow-history.workspace = true
 voxflow-insert.workspace = true
-voxflow-provider.workspace = true
-voxflow-router.workspace = true
-voxflow-secrets.workspace = true
 voxflow-platform.workspace = true
 voxflow-whisper.workspace = true
 voxflow-apple-speech.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
-objc2-app-kit = { version = "0.3.2", features = ["NSRunningApplication", "NSWorkspace"] }

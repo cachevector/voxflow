@@ -1,42 +1,24 @@
-# macOS Development Setup
+# macOS setup
 
-Users should install from the
-[DMG](https://github.com/cachevector/voxflow/releases/latest/download/VoxFlow-macos-arm64.dmg).
-This page is the source-build path.
+The supported target is macOS 26+, Apple Silicon, minimum M1/8 GB. Install Rust, Xcode with Swift 6.2+ and a compatible SDK, CMake, Node.js, and pnpm 9.
 
-## Prerequisites
-
-- macOS 26+ on Apple Silicon
-- Rust stable, Xcode Command Line Tools, `cmake` (for `whisper-rs`)
-- Node.js 20+ and pnpm 9+
-- Tauri CLI via devDependency (`pnpm tauri …`)
-
-## Build
-
-```bash
-pnpm install
+```sh
+pnpm install --frozen-lockfile
 pnpm tauri dev
-pnpm tauri build
 ```
 
-## Permissions
+Setup reports actual Microphone and Accessibility authorization. On macOS 27.2, the keyboard/paste permission is named Device Control and Data Access; earlier versions call it Accessibility. Grant both, install the verified local model explicitly, then record a practice sentence. Nothing is pasted during practice. A failed install or empty practice result does not complete setup. No cloud account or key is needed.
 
-System Settings → Privacy & Security:
+Default hotkey: Option+Control. Fn/Globe can be selected in Hotkey settings; disable a conflicting macOS Globe action if needed. Hold or toggle recording. Recording stops at the configured limit (maximum 120 seconds). Bluetooth hardware may need time to switch input profiles.
 
-1. **Microphone** — prompted on first capture; VoxFlow must be launched once before it appears in the list.
-2. **Accessibility** — required for the global **Option+Ctrl** event tap and synthetic **Cmd+V** paste.
+Settings and models are under `~/Library/Application Support/com.maskedsyntax.VoxFlow/`. Audio is not persisted. History is off unless explicitly enabled. History settings expose retention; the History page exposes export, deletion, latest-result recovery, and retry of a failed recording retained for at most five minutes.
 
-Open the onboarding panel in **Settings → General** or use **Hotkey → Open Accessibility settings**.
+The Privacy blocklist refuses recording in listed applications. Password/secure fields are blocked independently. Manual-edit learning is optional and disabled by default. Diagnostics are prepared locally for review and manual copying; no diagnostic upload runs in the background.
 
-## Hotkey
+The immediate development target is the owner's Mac mini M4 with 24 GB RAM. The local setup uses US English and the already installed `large-v3-turbo-q5_0` model, with Whisper selected explicitly and prewarming enabled. A local optimized app build does not require the multi-machine production release report:
 
-Default: **Option+Ctrl** (hold or toggle — Settings → Hotkey). Uses `CGEventTap`, not a letter-key global shortcut.
+```sh
+pnpm tauri build --bundles app
+```
 
-## Groq API key
-
-Settings → **AI Cleanup (Groq)**. Stored in Keychain under the `rewrite` secret ref. Apple Speech and local Whisper do not use Groq; only eligible transcript text is sent for optional cleanup.
-
-## Data paths
-
-- Settings: `~/Library/Application Support/com.maskedsyntax.VoxFlow/settings.json`
-- Whisper models: `~/Library/Application Support/com.maskedsyntax.VoxFlow/models/`
+The app bundle is `target/release/bundle/macos/VoxFlow.app`. For an existing installation, keep the same bundle identifier and sign with the exact same certificate identity and designated requirement before replacing `/Applications/VoxFlow.app` so macOS can retain the app's permissions. Back up the old app and settings first. Broad hardware qualification, notarized distribution, and the seven-day release gate are separate from making this personal installation work. See `production-readiness.md` for that later release scope.

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub enum TranscriptionEngine {
     Apple,
     Whisper,
+    #[serde(rename = "whisperkit")]
+    WhisperKit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +26,9 @@ pub enum FallbackReason {
 #[serde(default)]
 pub struct StageTimings {
     pub capture_ms: u64,
+    pub first_sample_ms: Option<u64>,
+    pub first_signal_ms: Option<u64>,
+    pub native_sample_rate: Option<u32>,
     pub vad_ms: u64,
     pub apple_finalize_ms: Option<u64>,
     pub whisper_greedy_ms: Option<u64>,

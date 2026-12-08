@@ -13,17 +13,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        if: runner.os == 'macOS'
+        with:
+          xcode-version: '26.0'
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: '1.99.1'
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --locked
+      - run: swift test --package-path crates/voxflow-apple-speech/swift
+      - run: cargo build -p voxflow-benchmark --features whisperkit --locked
+      - run: cargo test -p voxflow-whisper --features coreml-assets --lib --locked
+      - run: python3 -m unittest discover -s scripts -p "test_*.py"
 
   frontend:
     runs-on: ubuntu-latest
@@ -36,18 +45,25 @@ jobs:
         with:
           node-version: 20
           cache: pnpm
-      - run: pnpm install
-      - run: pnpm exec tsc --noEmit
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test
 
   tauri-build:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        if: runner.os == 'macOS'
+        with:
+          xcode-version: '26.0'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
       - uses: Swatinem/rust-cache@v2
       - uses: pnpm/action-setup@v4
         with:
@@ -56,6 +72,6 @@ jobs:
         with:
           node-version: 20
           cache: pnpm
-      - run: pnpm install
-      # Ubuntu runners are headless — compile-only; portals/hotkeys need a real desktop session.
+      - run: pnpm install --frozen-lockfile
+      # Compile/package only; live input and insertion use the separate hardware matrix.
       - run: pnpm tauri build --debug

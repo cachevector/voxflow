@@ -12,7 +12,7 @@ pub use hotkey::{
     AutostartBackend, Code, GlobalHotkeyBackend, HotkeyBinding, HotkeyError, HotkeyEvent, Modifiers,
 };
 #[cfg(target_os = "macos")]
-pub use macos_modifier_hotkey::MacModifierHotkey;
+pub use macos_modifier_hotkey::{set_modifier_binding, MacModifierHotkey};
 pub use manual_binding::ManualBindingHotkey;
 #[cfg(target_os = "linux")]
 pub use portal_hotkey::PortalHotkey;

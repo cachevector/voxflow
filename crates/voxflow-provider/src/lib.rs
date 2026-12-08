@@ -3,11 +3,19 @@
 //! Groq, or a fully self-hosted server (e.g. whisper.cpp-server/llama.cpp-server
 //! running on a Raspberry Pi) — only the base URL and key differ.
 
+#[cfg(feature = "cloud")]
 mod client;
 pub mod rewrite;
 pub mod vocab;
 
+#[cfg(feature = "cloud")]
 pub use client::{OpenAiCompatibleClient, ProviderError};
+#[cfg(not(feature = "cloud"))]
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("audio encoding failed: {0}")]
+    Encode(String),
+}
 pub use rewrite::{
     apply_dictionary, apply_rules, apply_snippets, finalize_text, rewritten_output_is_safe,
     should_cloud_rewrite, system_prompt_for_mode,
@@ -69,6 +77,7 @@ pub struct TranscribeOpts {
 /// Builds a client from a `ProviderConfig` plus its already-resolved secret
 /// (looked up from `voxflow-secrets` by the caller, keeping this crate free
 /// of a dependency on keyring/OS APIs).
+#[cfg(feature = "cloud")]
 pub fn build_client(
     config: &voxflow_config::ProviderConfig,
     api_key: Option<String>,

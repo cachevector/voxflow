@@ -15,3 +15,9 @@ AuthKey_*.p8
 
 # Benchmark recordings are local, not committed.
 fixtures/audio/
+
+.pnpm-store/
+**/.build/
+**/.swiftpm/
+
+__pycache__/

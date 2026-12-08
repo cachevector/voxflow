@@ -15,15 +15,13 @@ enum Lifecycle {
         session_id: u64,
         mode: DictationMode,
     },
-    Processing {
-        session_id: u64,
-    },
 }
 
 #[derive(Debug)]
 struct Controller {
     lifecycle: Lifecycle,
     next_session_id: u64,
+    processing: usize,
 }
 
 impl Default for Controller {
@@ -31,12 +29,40 @@ impl Default for Controller {
         Self {
             lifecycle: Lifecycle::Idle,
             next_session_id: 1,
+            processing: 0,
         }
+    }
+}
+
+impl Controller {
+    fn begin(&mut self, mode: DictationMode) -> Option<u64> {
+        if self.lifecycle != Lifecycle::Idle || self.processing >= 2 {
+            return None;
+        }
+        let id = self.next_session_id;
+        self.next_session_id = id.checked_add(1)?;
+        self.lifecycle = Lifecycle::Listening {
+            session_id: id,
+            mode,
+        };
+        Some(id)
+    }
+    fn finish(&mut self, id: u64) -> bool {
+        if !matches!(self.lifecycle, Lifecycle::Listening { session_id, .. } if session_id == id) {
+            return false;
+        }
+        self.lifecycle = Lifecycle::Idle;
+        self.processing += 1;
+        true
     }
 }
 
 static CONTROLLER: LazyLock<Mutex<Controller>> =
     LazyLock::new(|| Mutex::new(Controller::default()));
+
+type Job = (u64, voxflow_core::DictationPipeline);
+static JOBS: LazyLock<Mutex<Option<std::sync::mpsc::SyncSender<Job>>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 fn lifecycle() -> Lifecycle {
     CONTROLLER
@@ -49,6 +75,14 @@ fn lifecycle() -> Lifecycle {
 /// transcription work is dispatched to a separate worker so this loop never
 /// accumulates stale press/release pairs while VoxFlow is processing audio.
 pub fn spawn(app: AppHandle) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(2);
+    *JOBS.lock().unwrap() = Some(sender);
+    let worker_app = app.clone();
+    std::thread::spawn(move || {
+        while let Ok((id, job)) = receiver.recv() {
+            process_dictation(worker_app.clone(), id, job);
+        }
+    });
     let spawned = std::thread::Builder::new()
         .name("voxflow-hotkey-listener".into())
         .spawn(move || {
@@ -60,11 +94,13 @@ pub fn spawn(app: AppHandle) {
                 }
             };
 
+            let mut binding = HotkeyBinding::default_binding();
+            binding.label = app.state::<AppState>().engine.get_settings().hotkey.label;
             let registered = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
-                Ok(rt) => rt.block_on(backend.register(HotkeyBinding::default_binding())),
+                Ok(rt) => rt.block_on(backend.register(binding)),
                 Err(e) => {
                     tracing::error!("hotkey runtime unavailable: {e}");
                     return;
@@ -93,19 +129,6 @@ fn handle_hotkey_event(app: &AppHandle, event: HotkeyEvent) {
     }
 
     match lifecycle() {
-        Lifecycle::Processing { session_id } => {
-            if matches!(event, HotkeyEvent::Pressed | HotkeyEvent::Toggled) {
-                tracing::debug!(session_id, "ignored hotkey while dictation is processing");
-                emit_session_state(
-                    app,
-                    StateEvent::new(
-                        DictationState::Transcribing,
-                        Some("Still processing…".into()),
-                    ),
-                    session_id,
-                );
-            }
-        }
         Lifecycle::Listening { session_id, mode } => {
             let should_stop = event == HotkeyEvent::Toggled
                 || match mode {
@@ -126,6 +149,50 @@ fn handle_hotkey_event(app: &AppHandle, event: HotkeyEvent) {
     }
 }
 
+pub fn mark_overlay_shown(app: &AppHandle, id: u64) {
+    if matches!(lifecycle(), Lifecycle::Listening { session_id, .. } if session_id == id) {
+        app.state::<AppState>().engine.mark_bar_shown();
+    }
+}
+
+pub fn retry_last(app: &AppHandle) -> Result<(), String> {
+    let mut controller = CONTROLLER.lock().unwrap();
+    if controller.lifecycle != Lifecycle::Idle || controller.processing != 0 {
+        return Err("Wait for active dictation before retrying".into());
+    }
+    let job = app
+        .state::<AppState>()
+        .engine
+        .take_retry_job()
+        .map_err(|e| e.to_string())?;
+    let id = controller.next_session_id;
+    controller.next_session_id = controller.next_session_id.wrapping_add(1).max(1);
+    JOBS.lock()
+        .unwrap()
+        .as_ref()
+        .ok_or("Dictation worker unavailable")?
+        .try_send((id, job))
+        .map_err(|_| "Dictation queue unavailable")?;
+    controller.processing += 1;
+    drop(controller);
+    emit_session_state(
+        app,
+        StateEvent::new(
+            DictationState::Transcribing,
+            Some("Retrying retained recording…".into()),
+        ),
+        id,
+    );
+    windows::show_overlay(app);
+    Ok(())
+}
+
+pub fn cancel_user_dictation(app: &AppHandle) {
+    CONTROLLER.lock().unwrap().lifecycle = Lifecycle::Idle;
+    app.state::<AppState>().engine.cancel_current();
+    windows::hide_overlay(app);
+}
+
 fn cancel_interrupted_dictation(app: &AppHandle) {
     let interrupted_session = {
         let mut controller = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
@@ -134,7 +201,7 @@ fn cancel_interrupted_dictation(app: &AppHandle) {
                 controller.lifecycle = Lifecycle::Idle;
                 Some(session_id)
             }
-            Lifecycle::Idle | Lifecycle::Processing { .. } => None,
+            Lifecycle::Idle => None,
         }
     };
 
@@ -152,14 +219,18 @@ fn cancel_interrupted_dictation(app: &AppHandle) {
 fn start_dictation(app: &AppHandle, mode: DictationMode) {
     let session_id = {
         let mut controller = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
-        if controller.lifecycle != Lifecycle::Idle {
+        let Some(id) = controller.begin(mode) else {
+            let current = controller.next_session_id.saturating_sub(1);
+            drop(controller);
+            emit_session_state(
+                app,
+                StateEvent::new(
+                    DictationState::Transcribing,
+                    Some("The dictation queue is full; please wait".into()),
+                ),
+                current,
+            );
             return;
-        }
-        let id = controller.next_session_id;
-        controller.next_session_id = controller.next_session_id.wrapping_add(1).max(1);
-        controller.lifecycle = Lifecycle::Listening {
-            session_id: id,
-            mode,
         };
         id
     };
@@ -187,6 +258,13 @@ fn spawn_amplitude_poller(app: AppHandle, session_id: u64) {
     let _ = std::thread::Builder::new()
         .name(format!("voxflow-amplitude-{session_id}"))
         .spawn(move || {
+            let started = std::time::Instant::now();
+            let cap = app
+                .state::<AppState>()
+                .engine
+                .get_settings()
+                .session_cap_seconds
+                .min(120);
             while matches!(
                 lifecycle(),
                 Lifecycle::Listening {
@@ -194,6 +272,28 @@ fn spawn_amplitude_poller(app: AppHandle, session_id: u64) {
                     ..
                 } if active == session_id
             ) {
+                if started.elapsed().as_secs() >= cap as u64 {
+                    stop_dictation(&app, session_id);
+                    break;
+                }
+                let (receiving, signal) = app.state::<AppState>().engine.input_status();
+                use tauri::Emitter;
+                let _ = app.emit("dictation://input-status", (receiving, signal));
+                if !receiving && started.elapsed().as_secs() >= 3 {
+                    cancel_interrupted_dictation(&app);
+                    emit_session_state(
+                        &app,
+                        StateEvent::new(
+                            DictationState::Error,
+                            Some(
+                                "Microphone is not delivering audio; check the selected device"
+                                    .into(),
+                            ),
+                        ),
+                        session_id,
+                    );
+                    break;
+                }
                 let level = app.state::<AppState>().engine.current_input_level();
                 events::emit_amplitude(&app, level);
                 std::thread::sleep(Duration::from_millis(33));
@@ -207,16 +307,9 @@ fn spawn_amplitude_poller(app: AppHandle, session_id: u64) {
 fn stop_dictation(app: &AppHandle, session_id: u64) {
     {
         let mut controller = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(
-            controller.lifecycle,
-            Lifecycle::Listening {
-                session_id: active,
-                ..
-            } if active == session_id
-        ) {
+        if !controller.finish(session_id) {
             return;
         }
-        controller.lifecycle = Lifecycle::Processing { session_id };
     }
 
     emit_session_state(
@@ -225,40 +318,43 @@ fn stop_dictation(app: &AppHandle, session_id: u64) {
         session_id,
     );
 
-    let worker_app = app.clone();
-    let spawned = std::thread::Builder::new()
-        .name(format!("voxflow-processing-{session_id}"))
-        .spawn(move || process_dictation(worker_app, session_id));
-    if let Err(error) = spawned {
-        tracing::error!(session_id, "failed to spawn dictation worker: {error}");
+    let job = app.state::<AppState>().engine.finish_recording();
+    let sent = JOBS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|sender| sender.try_send((session_id, job)).is_ok());
+    if !sent {
+        let mut controller = CONTROLLER.lock().unwrap();
+        controller.processing = controller.processing.saturating_sub(1);
+        drop(controller);
         emit_session_state(
             app,
             StateEvent::new(
                 DictationState::Error,
-                Some("Could not start transcription".into()),
+                Some("Dictation queue unavailable".into()),
             ),
             session_id,
         );
-        set_idle_if_session(session_id);
-        windows::hide_overlay_after(app.clone(), Duration::from_millis(1500));
     }
 }
 
-fn process_dictation(app: AppHandle, session_id: u64) {
+fn process_dictation(app: AppHandle, session_id: u64, job: voxflow_core::DictationPipeline) {
     let app_state = app.state::<AppState>();
     let mut hide_delay = Duration::from_millis(150);
     let completion_app = app.clone();
 
-    match app_state
-        .engine
-        .on_hotkey_up_with_completion(None, move || {
-            emit_session_state(
-                &completion_app,
-                StateEvent::new(DictationState::Idle, None),
-                session_id,
-            );
+    match app_state.engine.process_recording(job, None, move || {
+        emit_session_state(
+            &completion_app,
+            StateEvent::new(DictationState::Idle, None),
+            session_id,
+        );
+        let controller = CONTROLLER.lock().unwrap();
+        if controller.lifecycle == Lifecycle::Idle && controller.processing <= 1 {
             windows::hide_overlay(&completion_app);
-        }) {
+        }
+    }) {
         Ok(result) => {
             let privacy = app_state.engine.get_settings().privacy;
             if privacy.learn_from_manual_edits
@@ -297,8 +393,14 @@ fn process_dictation(app: AppHandle, session_id: u64) {
         }
     }
 
-    set_idle_if_session(session_id);
-    windows::hide_overlay_after(app, hide_delay);
+    {
+        let mut controller = CONTROLLER.lock().unwrap();
+        controller.processing = controller.processing.saturating_sub(1);
+    }
+    let controller = CONTROLLER.lock().unwrap();
+    if controller.lifecycle == Lifecycle::Idle && controller.processing == 0 {
+        windows::hide_overlay_after(app, hide_delay);
+    }
 }
 
 fn emit_session_state(app: &AppHandle, mut event: StateEvent, session_id: u64) {
@@ -311,8 +413,7 @@ fn set_idle_if_session(session_id: u64) {
     let same_session = match controller.lifecycle {
         Lifecycle::Listening {
             session_id: active, ..
-        }
-        | Lifecycle::Processing { session_id: active } => active == session_id,
+        } => active == session_id,
         Lifecycle::Idle => false,
     };
     if same_session {
@@ -332,14 +433,18 @@ mod tests {
     }
 
     #[test]
-    fn processing_is_distinct_from_listening() {
-        assert_ne!(
-            Lifecycle::Listening {
-                session_id: 7,
-                mode: DictationMode::PushToTalk,
-            },
-            Lifecycle::Processing { session_id: 7 }
-        );
+    fn bounded_queue_allows_a_second_recording_and_rejects_stale_releases() {
+        let mut controller = Controller::default();
+        let first = controller.begin(DictationMode::PushToTalk).unwrap();
+        assert!(controller.begin(DictationMode::PushToTalk).is_none());
+        assert!(controller.finish(first));
+        let second = controller.begin(DictationMode::PushToTalk).unwrap();
+        assert!(second > first);
+        assert!(!controller.finish(first));
+        assert!(controller.finish(second));
+        assert!(controller.begin(DictationMode::PushToTalk).is_none());
+        controller.processing -= 1;
+        assert!(controller.begin(DictationMode::PushToTalk).unwrap() > second);
     }
 
     #[test]

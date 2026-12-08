@@ -22,7 +22,7 @@ fn main() -> Result<()> {
         capture.sample_rate()
     );
 
-    capture.begin_utterance();
+    capture.begin_utterance()?;
     std::thread::sleep(std::time::Duration::from_secs(4));
     let samples: Vec<f32> = capture
         .finish_utterance()

@@ -1,65 +1,10 @@
 ---
-title: Provider keys
-description: Set up the AI rewrite pass with Groq, OpenAI, or your own self-hosted OpenAI-compatible server — and how VoxFlow stores those keys.
+title: Offline operation
+description: Install local speech models and understand offline operation.
 group: Using VoxFlow
 order: 5
 ---
 
-Transcription is local, so it needs no key at all. The one step that can leave your machine
-is the **AI rewrite pass**, which turns a raw transcript into a clean sentence.
+VoxFlow no longer accepts cloud provider keys or sends audio or transcripts to remote inference services. Install the speech model explicitly during setup, then dictate offline. Existing Keychain items from older versions are left untouched.
 
-VoxFlow talks to that step through a single generic OpenAI-compatible HTTP adapter. Any
-service or server that speaks that API will work — you supply a base URL and, if it needs
-one, a key.
-
-## Where keys are stored
-
-Keys go into the **macOS Keychain** through the `keyring` crate, under a named secret
-reference. They are never written to `settings.json`.
-
-You can inspect or remove them yourself in Keychain Access, or from the command line with the
-`voxflowctl` key management commands in the repository.
-
-## Groq
-
-The default for the rewrite pass, because it is fast and the cleanup call is small.
-
-1. Create a key at [console.groq.com](https://console.groq.com).
-2. Open **Settings → AI Cleanup (Groq)** and paste it in.
-
-Apple Speech and local Whisper transcription do not use Groq — only an eligible adaptive text-cleanup call does.
-
-## OpenAI
-
-Same adapter, different base URL and key. Create a key at
-[platform.openai.com](https://platform.openai.com) and enter it under the provider settings.
-
-Cloud transcription is intentionally outside VoxFlow's speech path. Apple Speech and Whisper
-keep audio on the Mac.
-
-## A server you run yourself
-
-Point VoxFlow's optional cleanup at any OpenAI-compatible server on your own hardware, such as
-`llama.cpp-server` or Ollama in OpenAI-compatible mode.
-
-1. Set the provider kind to **Custom Endpoint**.
-2. Enter the base URL, for example `http://homeserver.tailnet-name.ts.net:8080/v1`.
-3. Enter a key only if your server requires one.
-
-Marginal cost is effectively zero — you are paying for hardware you already own. Reaching
-that server away from home is up to you; a VPN or tunnel like Tailscale is the usual answer.
-VoxFlow simply calls whatever base URL it is given.
-
-## No rewrite at all
-
-Turn the rewrite pass off and VoxFlow makes no network calls whatsoever. You get the raw
-Whisper transcript, fillers and all, entirely on device.
-
-## What it costs
-
-The rewrite pass runs over a short piece of text, so it is cheap on any provider. If you also
-route transcription to the cloud, that is the part that adds up, and it is billed per minute
-of audio — VAD trimming keeps that number down by never sending silence.
-
-VoxFlow tracks cost per dictation, projects the month, and can warn you at 50, 80, and 100
-percent of a cap you set.
+The evaluation build supports Apple Speech and installed Whisper. WhisperKit is an optional developer benchmark backend. A production engine will be chosen from measured accuracy, latency, and memory results.

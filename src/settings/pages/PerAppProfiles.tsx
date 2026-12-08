@@ -1,5 +1,5 @@
 import type { PageProps } from "../App";
-import { Row, Section, Select, Toggle } from "../components/Field";
+import { Row, Section, Select } from "../components/Field";
 import type { OutputMode } from "@/shared/types";
 
 const OUTPUT_MODES: { value: OutputMode; label: string }[] = [
@@ -31,12 +31,7 @@ export default function PerAppProfiles({ settings, update }: PageProps) {
               options={OUTPUT_MODES}
             />
           </Row>
-          <Row label="Disable cloud for this app" hint="Route to the cheapest tier instead">
-            <Toggle
-              checked={profile.disable_cloud}
-              onChange={(v) => setProfile(i, { disable_cloud: v })}
-            />
-          </Row>
+
         </div>
       ))}
     </Section>

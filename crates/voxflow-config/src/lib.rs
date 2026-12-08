@@ -72,7 +72,7 @@ impl ProviderKind {
 /// Config for a single OpenAI-compatible call target (transcription or rewrite).
 /// The actual secret lives in the OS keychain, looked up by `api_key_ref` via
 /// `voxflow-secrets` — never stored here in plaintext.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
     /// Required for `CustomEndpoint`; overrides the default for known providers if set.
@@ -147,7 +147,7 @@ pub struct PrivacyConfig {
 impl Default for PrivacyConfig {
     fn default() -> Self {
         Self {
-            save_history: true,
+            save_history: false,
             auto_delete_days: Some(30),
             never_save_audio: true,
             learn_from_manual_edits: false,
@@ -200,6 +200,8 @@ pub enum TranscriptionEnginePreference {
     Automatic,
     Apple,
     Whisper,
+    #[serde(rename = "whisperkit")]
+    WhisperKit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,18 +265,56 @@ pub struct SpeechConfig {
     pub preferred_locale: String,
     /// GGML fallback model id without prefix.
     pub fallback_model_id: String,
+    #[serde(default)]
+    pub example_sentence: String,
+    #[serde(default = "default_whisperkit_model")]
+    pub whisperkit_model_id: String,
     pub prewarm_on_launch: bool,
     /// Incremented after the macOS 26 speech assets and turbo fallback are prepared.
     #[serde(default)]
     pub preparation_version: u32,
 }
 
+fn default_whisperkit_model() -> String {
+    "openai_whisper-large-v3-v20240930_turbo".into()
+}
+
+#[derive(Deserialize)]
+struct ProductionSpeechDefaults {
+    qualified: bool,
+    engine: TranscriptionEnginePreference,
+    model: String,
+    locale: String,
+}
+
 impl Default for SpeechConfig {
     fn default() -> Self {
+        let selected: ProductionSpeechDefaults =
+            serde_json::from_str(include_str!("../../../release/engine.json"))
+                .expect("valid checked-in production engine selection");
+        let engine = if selected.qualified {
+            selected.engine
+        } else {
+            TranscriptionEnginePreference::Automatic
+        };
         Self {
-            engine: TranscriptionEnginePreference::Automatic,
-            preferred_locale: "system".into(),
-            fallback_model_id: "large-v3-turbo-q5_0".into(),
+            engine,
+            preferred_locale: selected.locale,
+            fallback_model_id: if selected.qualified
+                && engine == TranscriptionEnginePreference::Whisper
+            {
+                selected.model.clone()
+            } else {
+                "large-v3-turbo-q5_0".into()
+            },
+            example_sentence: String::new(),
+            whisperkit_model_id: if selected.qualified
+                && engine == TranscriptionEnginePreference::WhisperKit
+            {
+                selected.model
+            } else {
+                default_whisperkit_model()
+            },
             prewarm_on_launch: true,
             preparation_version: 0,
         }
@@ -284,33 +324,44 @@ impl Default for SpeechConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub schema_version: u32,
+    #[serde(skip_serializing, default)]
     pub quality_mode: QualityMode,
     pub dictation_mode: DictationMode,
     pub hotkey: HotkeyConfig,
     pub microphone_device: Option<String>,
     #[serde(default)]
     pub speech: SpeechConfig,
+    #[serde(skip_serializing, default)]
     pub transcription_provider: ProviderConfig,
+    #[serde(skip_serializing, default)]
     pub rewrite_provider: ProviderConfig,
     #[serde(default)]
+    #[serde(skip_serializing)]
     pub rewrite_policy: RewritePolicy,
+    #[serde(skip_serializing, default)]
     pub rewrite_prompt: String,
     pub session_cap_seconds: u32,
     pub clipboard_restore: bool,
     pub launch_at_login: bool,
     pub bar_position: BarPosition,
+    #[serde(skip_serializing, default)]
     pub cost_control: CostControlConfig,
     pub privacy: PrivacyConfig,
+    #[serde(skip_serializing, default)]
     pub crash_reporting_opt_in: bool,
+    #[serde(skip_serializing, default)]
     pub analytics_opt_in: bool,
     pub onboarding_complete: bool,
+    #[serde(skip_serializing, default)]
     pub license: LicenseInfo,
     pub app_profiles: Vec<AppProfile>,
     pub snippets: Vec<Snippet>,
     pub dictionary: Vec<DictionaryEntry>,
     #[serde(default)]
     pub vocabulary_suggestion_dismissals: Vec<VocabularySuggestionDismissal>,
+    #[serde(skip_serializing, default)]
     pub rewrite_commands: Vec<RewriteCommand>,
+    #[serde(skip_serializing, default)]
     pub history_limit_free: u32,
 }
 
@@ -332,7 +383,7 @@ pub enum BarPosition {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            schema_version: 7,
+            schema_version: 8,
             quality_mode: QualityMode::Hybrid,
             dictation_mode: DictationMode::PushToTalk,
             hotkey: HotkeyConfig::default(),
@@ -340,7 +391,7 @@ impl Default for Settings {
             speech: SpeechConfig::default(),
             transcription_provider: ProviderConfig::default_transcription(),
             rewrite_provider: ProviderConfig::default_rewrite(),
-            rewrite_policy: RewritePolicy::Adaptive,
+            rewrite_policy: RewritePolicy::Off,
             rewrite_prompt: DEFAULT_REWRITE_PROMPT.into(),
             session_cap_seconds: 120,
             clipboard_restore: true,
@@ -393,11 +444,7 @@ fn default_app_profiles() -> Vec<AppProfile> {
 
 impl Settings {
     pub fn max_history_entries(&self) -> u32 {
-        if matches!(self.license.tier, LicenseTier::Pro | LicenseTier::Beta) {
-            u32::MAX
-        } else {
-            self.history_limit_free
-        }
+        u32::MAX
     }
 }
 
@@ -436,7 +483,13 @@ pub fn load_settings() -> Result<Settings, ConfigError> {
     }
 
     let data = fs::read_to_string(&path)?;
-    let mut value: serde_json::Value = serde_json::from_str(&data)?;
+    let mut value: serde_json::Value = match serde_json::from_str(&data) {
+        Ok(value) => value,
+        Err(original) => {
+            let backup = fs::read_to_string(path.with_extension("json.bak"))?;
+            serde_json::from_str(&backup).map_err(|_| ConfigError::Json(original))?
+        }
+    };
     migrate_settings_json(&mut value);
     let settings: Settings = serde_json::from_value(value)?;
     Ok(migrate_settings(settings))
@@ -488,11 +541,63 @@ fn migrate_settings(mut settings: Settings) -> Settings {
     if settings.schema_version < 6 {
         settings.launch_at_login = true;
     }
-    settings.schema_version = 7;
+    if settings.schema_version < 8 {
+        settings.privacy.save_history = false;
+    }
+    if settings.speech.preferred_locale == "system" {
+        settings.speech.preferred_locale = "en-US".into();
+    }
+    settings.schema_version = 8;
+    settings.rewrite_policy = RewritePolicy::Off;
+    settings.privacy.never_save_audio = true;
+    settings.analytics_opt_in = false;
+    settings.crash_reporting_opt_in = false;
     if settings.rewrite_prompt.trim() == LEGACY_REWRITE_PROMPT {
         settings.rewrite_prompt = DEFAULT_REWRITE_PROMPT.to_string();
     }
     settings
+}
+
+pub fn validate_settings(settings: &Settings) -> Result<(), ConfigError> {
+    if settings.session_cap_seconds == 0 || settings.session_cap_seconds > 120 {
+        return Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "recording limit must be 1–120 seconds",
+        )));
+    }
+    if settings.speech.example_sentence.chars().count() > 300 {
+        return Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "example sentence must be at most 300 characters",
+        )));
+    }
+    if !["base.en", "small.en", "large-v3-turbo-q5_0"]
+        .contains(&settings.speech.fallback_model_id.as_str())
+    {
+        return Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unregistered speech model",
+        )));
+    }
+    if ![
+        "openai_whisper-base.en",
+        "openai_whisper-small.en",
+        "openai_whisper-large-v3-v20240930_turbo",
+    ]
+    .contains(&settings.speech.whisperkit_model_id.as_str())
+    {
+        return Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unregistered WhisperKit model",
+        )));
+    }
+    if !["Option+Ctrl", "Fn"].contains(&settings.hotkey.label.as_str()) {
+        return Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsupported hotkey binding",
+        )));
+    }
+    Ok(())
 }
 
 pub fn save_settings(settings: &Settings) -> Result<(), ConfigError> {
@@ -501,10 +606,62 @@ pub fn save_settings(settings: &Settings) -> Result<(), ConfigError> {
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
     }
-    let data = serde_json::to_string_pretty(settings)?;
-    fs::write(path, data)?;
+    validate_settings(settings)?;
+    let mut safe = settings.clone();
+    safe.rewrite_policy = RewritePolicy::Off;
+    safe.privacy.never_save_audio = true;
+    safe.analytics_opt_in = false;
+    safe.crash_reporting_opt_in = false;
+    let data = serde_json::to_string_pretty(&safe)?;
+    write_atomic(&path, data.as_bytes())?;
     Ok(())
+}
+
+fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), id));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        let mut file = options.open(&temp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        if path.exists()
+            && fs::read(path)
+                .ok()
+                .is_some_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok())
+        {
+            let backup = path.with_extension("json.bak");
+            fs::copy(path, &backup)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(backup, fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        fs::rename(&temp, path)?;
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -515,11 +672,12 @@ mod tests {
     fn default_settings_hybrid_mode() {
         let s = Settings::default();
         assert_eq!(s.quality_mode, QualityMode::Hybrid);
-        assert_eq!(s.rewrite_policy, RewritePolicy::Adaptive);
+        assert_eq!(s.rewrite_policy, RewritePolicy::Off);
+        assert!(!s.privacy.save_history);
         assert_eq!(s.speech.engine, TranscriptionEnginePreference::Automatic);
         assert_eq!(s.speech.fallback_model_id, "large-v3-turbo-q5_0");
         assert!(s.launch_at_login);
-        assert_eq!(s.max_history_entries(), 50);
+        assert_eq!(s.max_history_entries(), u32::MAX);
         assert!(s.rewrite_prompt.contains("Repair technical terms"));
     }
 
@@ -542,7 +700,7 @@ mod tests {
 
         let migrated = migrate_settings(old);
 
-        assert_eq!(migrated.schema_version, 7);
+        assert_eq!(migrated.schema_version, 8);
         assert!(migrated.launch_at_login);
     }
 

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -114,7 +114,25 @@ impl HistoryStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Ok(Connection::open(path)?)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(parent) = path.parent() {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| HistoryError::Config(e.to_string()))?;
+            }
+        }
+        let connection = Connection::open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| HistoryError::Config(e.to_string()))?;
+        }
+        connection.busy_timeout(std::time::Duration::from_secs(2))?;
+        connection.pragma_update(None, "secure_delete", true)?;
+        migrate_connection(&connection)?;
+        Ok(connection)
     }
 
     pub fn insert(&self, entry: &HistoryEntry) -> Result<(), HistoryError> {
@@ -179,12 +197,20 @@ impl HistoryStore {
 
     pub fn delete_older_than_days(&self, days: u32) -> Result<u64, HistoryError> {
         let conn = self.connect()?;
-        let cutoff = Local::now() - chrono::Duration::days(days as i64);
+        let cutoff = Utc::now() - chrono::Duration::days(days as i64);
         let count = conn.execute(
             "DELETE FROM history WHERE created_at < ?1",
             params![cutoff.to_rfc3339()],
         )?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(count as u64)
+    }
+
+    pub fn clear(&self) -> Result<(), HistoryError> {
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM history", [])?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
     }
 
     pub fn enforce_limit(&self, max_entries: u32) -> Result<(), HistoryError> {

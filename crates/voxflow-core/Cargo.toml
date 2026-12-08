@@ -3,6 +3,10 @@ name = "voxflow-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+whisperkit = ["voxflow-apple-speech/whisperkit"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
@@ -17,12 +21,9 @@ uuid.workspace = true
 
 voxflow-audio.workspace = true
 voxflow-config.workspace = true
-voxflow-cost.workspace = true
 voxflow-history.workspace = true
 voxflow-insert.workspace = true
 voxflow-provider.workspace = true
-voxflow-router.workspace = true
-voxflow-secrets.workspace = true
 voxflow-vad.workspace = true
 voxflow-whisper.workspace = true
 voxflow-transcription.workspace = true

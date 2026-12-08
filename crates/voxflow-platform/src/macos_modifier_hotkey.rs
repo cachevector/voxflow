@@ -10,18 +10,32 @@ use core_graphics::event::{
 };
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    fn AXIsProcessTrusted() -> bool;
+}
+
+static REQUIRED_FLAGS: AtomicU64 = AtomicU64::new((1 << 18) | (1 << 19));
+pub fn set_modifier_binding(label: &str) {
+    REQUIRED_FLAGS.store(
+        if label == "Fn" {
+            1 << 23
+        } else {
+            (1 << 18) | (1 << 19)
+        },
+        Ordering::SeqCst,
+    );
 }
 
 fn both_modifiers(flags: CGEventFlags) -> bool {
-    flags.contains(CGEventFlags::CGEventFlagControl)
-        && flags.contains(CGEventFlags::CGEventFlagAlternate)
+    let required = REQUIRED_FLAGS.load(Ordering::Relaxed);
+    let relevant = flags.bits() & ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 23));
+    relevant == required
 }
 
 pub struct MacModifierHotkey {
@@ -49,7 +63,8 @@ impl MacModifierHotkey {
 
 #[async_trait]
 impl GlobalHotkeyBackend for MacModifierHotkey {
-    async fn register(&self, _binding: HotkeyBinding) -> Result<(), HotkeyError> {
+    async fn register(&self, binding: HotkeyBinding) -> Result<(), HotkeyError> {
+        set_modifier_binding(&binding.label);
         if self.active.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -59,7 +74,12 @@ impl GlobalHotkeyBackend for MacModifierHotkey {
 
         thread::Builder::new()
             .name("voxflow-hotkey-tap".into())
-            .spawn(move || run_event_tap(tx, active))
+            .spawn(move || {
+                while active.load(Ordering::SeqCst) {
+                    run_event_tap(tx.clone(), active.clone());
+                    thread::sleep(std::time::Duration::from_secs(2));
+                }
+            })
             .map_err(|e| HotkeyError::Other(e.into()))?;
 
         Ok(())
@@ -77,6 +97,7 @@ impl GlobalHotkeyBackend for MacModifierHotkey {
 
 fn run_event_tap(tx: async_channel::Sender<HotkeyEvent>, active: Arc<AtomicBool>) {
     let prev_both = Cell::new(false);
+    let suppressed = Cell::new(false);
     // The callback only receives a CGEventTapProxy, which is not the mach port
     // accepted by CGEventTapEnable. Publish the port after construction so a
     // disable notification can re-enable this exact tap in place.
@@ -84,7 +105,9 @@ fn run_event_tap(tx: async_channel::Sender<HotkeyEvent>, active: Arc<AtomicBool>
     let callback_tap_port = tap_port.clone();
 
     let tap = match CGEventTap::new(
-        CGEventTapLocation::HID,
+        // HID taps are reserved for root. This app only needs events from
+        // the current login session, under its normal accessibility grant.
+        CGEventTapLocation::Session,
         CGEventTapPlacement::HeadInsertEventTap,
         CGEventTapOptions::Default,
         vec![
@@ -114,6 +137,17 @@ fn run_event_tap(tx: async_channel::Sender<HotkeyEvent>, active: Arc<AtomicBool>
                 return Some(event.clone());
             }
 
+            if matches!(event_type, CGEventType::KeyDown) && prev_both.get() {
+                suppressed.set(true);
+                prev_both.set(false);
+                let _ = tx.try_send(HotkeyEvent::Interrupted);
+            }
+            if suppressed.get() {
+                if !both_modifiers(event.get_flags()) {
+                    suppressed.set(false);
+                }
+                return Some(event.clone());
+            }
             let both = both_modifiers(event.get_flags());
             let prev = prev_both.get();
             if both && !prev {
@@ -127,8 +161,10 @@ fn run_event_tap(tx: async_channel::Sender<HotkeyEvent>, active: Arc<AtomicBool>
     ) {
         Ok(t) => t,
         Err(()) => {
+            let trusted = unsafe { AXIsProcessTrusted() };
             tracing::error!(
-                "failed to create CGEventTap — grant Accessibility permission in System Settings"
+                accessibility_authorized = trusted,
+                "Could not start the session keyboard listener. Check VoxFlow under Privacy & Security → Device Control and Data Access (Accessibility on older macOS)."
             );
             return;
         }
@@ -148,6 +184,7 @@ fn run_event_tap(tx: async_channel::Sender<HotkeyEvent>, active: Arc<AtomicBool>
         core_foundation::runloop::kCFRunLoopCommonModes
     });
     tap.enable();
+    tracing::info!("Global modifier shortcut listener ready");
     CFRunLoop::run_current();
 }
 

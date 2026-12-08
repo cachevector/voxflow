@@ -9,16 +9,35 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    settings: Settings,
-) -> Result<(), String> {
-    sync_launch_at_login(&app, settings.launch_at_login)?;
-    state
-        .engine
-        .save_settings(settings)
-        .map_err(|e| e.to_string())
+pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let state = app.state::<AppState>();
+        voxflow_config::validate_settings(&settings).map_err(|error| error.to_string())?;
+        let previous = state.engine.get_settings();
+        let changes_engine = previous.speech.engine != settings.speech.engine
+            || previous.speech.fallback_model_id != settings.speech.fallback_model_id
+            || previous.speech.whisperkit_model_id != settings.speech.whisperkit_model_id;
+        if changes_engine
+            && (state.engine.has_active_jobs()
+                || state.engine.current_state() == voxflow_core::DictationState::Listening)
+        {
+            return Err(
+                "Finish or dismiss retained dictation before changing speech models".into(),
+            );
+        }
+        sync_launch_at_login(&app, settings.launch_at_login)?;
+        let binding = settings.hotkey.label.clone();
+        if let Err(error) = state.engine.save_settings(settings) {
+            let _ = sync_launch_at_login(&app, previous.launch_at_login);
+            return Err(error.to_string());
+        }
+        #[cfg(target_os = "macos")]
+        voxflow_platform::set_modifier_binding(&binding);
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Reconcile VoxFlow's saved preference with the operating system's login item.

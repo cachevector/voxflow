@@ -79,12 +79,14 @@ export interface RewriteCommand {
 }
 
 export type RewritePolicy = "off" | "adaptive" | "always";
-export type TranscriptionEnginePreference = "automatic" | "apple" | "whisper";
+export type TranscriptionEnginePreference = "automatic" | "apple" | "whisper" | "whisperkit";
 
 export interface SpeechConfig {
   engine: TranscriptionEnginePreference;
   preferred_locale: string;
   fallback_model_id: string;
+  example_sentence: string;
+  whisperkit_model_id: string;
   prewarm_on_launch: boolean;
   preparation_version: number;
 }
@@ -188,6 +190,9 @@ export interface SpeechCapabilities {
   downloadable_locales: string[];
   fallback_model_id: string;
   fallback_model_ready: boolean;
+  fallback_model_loaded: boolean;
+  whisperkit_available: boolean;
+  ready: boolean;
   preparation_required: boolean;
 }
 

@@ -54,31 +54,6 @@ const BUILTIN_TERMS: &[&str] = &[
     "TOML",
 ];
 
-/// High-confidence post-STT phrase fixes. Only mappings that are almost never
-/// valid English as written. Ambiguous splits like "hand of" stay out — those
-/// are handled by the Whisper prompt and the rewrite pass.
-const BUILTIN_CORRECTIONS: &[(&str, &str)] = &[
-    ("leet code", "LeetCode"),
-    ("lead code", "LeetCode"),
-    ("zelich", "Zellij"),
-    ("zellich", "Zellij"),
-    ("zelij", "Zellij"),
-    ("swelt", "Svelte"),
-    ("iterm2", "iTerm2"),
-    ("i term 2", "iTerm2"),
-    ("vs code", "VS Code"),
-    ("next js", "Next.js"),
-    ("nextjs", "Next.js"),
-    ("node js", "Node.js"),
-    ("nodejs", "Node.js"),
-    ("x code", "Xcode"),
-    ("test flight", "TestFlight"),
-    ("type script", "TypeScript"),
-    ("java script", "JavaScript"),
-    ("git hub", "GitHub"),
-    ("git lab", "GitLab"),
-];
-
 /// Decoder prefix for whisper.cpp. Kept short — the prompt window is ~224 tokens.
 pub fn whisper_initial_prompt(dictionary: &[DictionaryEntry]) -> String {
     let mut terms: Vec<String> = BUILTIN_TERMS.iter().map(|s| (*s).to_string()).collect();
@@ -125,71 +100,65 @@ pub fn rewrite_vocab_suffix(dictionary: &[DictionaryEntry]) -> String {
 /// Applies built-in high-confidence phrase fixes, then the user's dictionary
 /// replacements. Terms without a replacement are vocab-only (Whisper/rewrite).
 pub fn apply_vocabulary(text: &str, dictionary: &[DictionaryEntry]) -> String {
-    let mut pairs: Vec<(String, String)> = BUILTIN_CORRECTIONS
+    let pairs = dictionary
         .iter()
-        .map(|(from, to)| ((*from).to_string(), (*to).to_string()))
-        .collect();
-
-    for entry in dictionary {
-        if let Some(replacement) = &entry.replacement {
-            let from = entry.term.trim();
-            let to = replacement.trim();
-            if !from.is_empty() && !to.is_empty() {
-                pairs.push((from.to_string(), to.to_string()));
-            }
-        }
-    }
-
+        .flat_map(|entry| {
+            let canonical = entry.replacement.as_deref().unwrap_or(&entry.term);
+            [
+                (entry.term.clone(), canonical.to_string()),
+                (canonical.to_string(), canonical.to_string()),
+            ]
+        })
+        .collect::<Vec<_>>();
     apply_phrase_replacements(text, &pairs)
 }
 
-/// Case-insensitive, word-boundary replacements. Longer needles run first so
-/// "leet code" wins over a hypothetical "leet".
+/// Choose the longest valid whole-word rule at each input position. Output is
+/// never scanned again, so user rules cannot cascade or corrupt each other.
 pub fn apply_phrase_replacements(text: &str, pairs: &[(String, String)]) -> String {
-    let mut ordered: Vec<&(String, String)> = pairs.iter().collect();
-    ordered.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
-
-    let mut result = text.to_string();
-    for (from, to) in ordered {
-        result = replace_whole_phrase(&result, from, to);
-    }
-    result
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-fn replace_whole_phrase(text: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() || text.is_empty() {
-        return text.to_string();
-    }
-
-    let hay_lower: Vec<char> = text.to_ascii_lowercase().chars().collect();
-    let needle_lower: Vec<char> = needle.to_ascii_lowercase().chars().collect();
-    let original: Vec<char> = text.chars().collect();
-    if needle_lower.len() > hay_lower.len() {
-        return text.to_string();
-    }
-
+    use regex::{escape, RegexBuilder};
+    let mut ordered = pairs
+        .iter()
+        .filter(|(from, to)| !from.trim().is_empty() && !to.trim().is_empty())
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|p| std::cmp::Reverse(p.0.chars().count()));
+    let rules = ordered
+        .into_iter()
+        .filter_map(|(from, to)| {
+            let pattern = format!(
+                "^(?:{})",
+                from.split_whitespace()
+                    .map(escape)
+                    .collect::<Vec<_>>()
+                    .join(r"\s+")
+            );
+            RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+                .ok()
+                .map(|regex| (regex, to))
+        })
+        .collect::<Vec<_>>();
+    let word = |c: char| {
+        c.is_alphanumeric() || c == '_' || unicode_normalization::char::is_combining_mark(c)
+    };
     let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < hay_lower.len() {
-        let remaining = hay_lower.len() - i;
-        if remaining >= needle_lower.len()
-            && hay_lower[i..i + needle_lower.len()] == needle_lower[..]
-        {
-            let start_ok = i == 0 || !is_word_char(original[i.saturating_sub(1)]);
-            let end = i + needle_lower.len();
-            let end_ok = end == original.len() || !is_word_char(original[end]);
-            if start_ok && end_ok {
+    let mut cursor = 0;
+    while cursor < text.len() {
+        if !text[..cursor].chars().next_back().is_some_and(word) {
+            if let Some((end, replacement)) = rules.iter().find_map(|(regex, replacement)| {
+                let found = regex.find(&text[cursor..])?;
+                let end = cursor + found.end();
+                (!text[end..].chars().next().is_some_and(word)).then_some((end, replacement))
+            }) {
                 out.push_str(replacement);
-                i = end;
+                cursor = end;
                 continue;
             }
         }
-        out.push(original[i]);
-        i += 1;
+        let character = text[cursor..].chars().next().unwrap();
+        out.push(character);
+        cursor += character.len_utf8();
     }
     out
 }
@@ -211,12 +180,12 @@ mod tests {
     }
 
     #[test]
-    fn builtin_fixes_leetcode_split() {
+    fn unconfirmed_corrections_preserve_wording() {
         let out = apply_vocabulary("practice these from lead code only", &[]);
-        assert_eq!(out, "practice these from LeetCode only");
+        assert_eq!(out, "practice these from lead code only");
 
         let out = apply_vocabulary("I use leet code daily", &[]);
-        assert_eq!(out, "I use LeetCode daily");
+        assert_eq!(out, "I use leet code daily");
     }
 
     #[test]
@@ -237,12 +206,12 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_term_without_replacement_is_ignored_here() {
+    fn dictionary_term_canonicalizes_case() {
         let dict = vec![DictionaryEntry {
             term: "handoff".into(),
             replacement: None,
         }];
-        let out = apply_vocabulary("do the handoff now", &dict);
+        let out = apply_vocabulary("do the HANDOFF now", &dict);
         assert_eq!(out, "do the handoff now");
     }
 
@@ -254,6 +223,22 @@ mod tests {
         }];
         let out = apply_vocabulary("SWELT and swelter", &dict);
         assert_eq!(out, "Svelte and swelter");
+    }
+
+    #[test]
+    fn replacements_never_cascade_and_respect_unicode_boundaries() {
+        let pairs = vec![
+            ("alpha".into(), "beta".into()),
+            ("beta".into(), "gamma".into()),
+        ];
+        assert_eq!(
+            apply_phrase_replacements("alpha beta", &pairs),
+            "beta gamma"
+        );
+        assert_eq!(
+            apply_phrase_replacements("éalpha alpha", &pairs),
+            "éalpha beta"
+        );
     }
 
     #[test]

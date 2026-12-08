@@ -1,0 +1,6 @@
+{
+  "qualified": false,
+  "engine": "automatic",
+  "model": "large-v3-turbo-q5_0",
+  "locale": "en-US"
+}

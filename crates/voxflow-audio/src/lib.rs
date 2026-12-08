@@ -8,15 +8,13 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::warn;
-use voxflow_vad::IncrementalVoiceActivityDetector;
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 pub const PRE_ROLL: Duration = Duration::from_millis(120);
 pub const CALLBACK_BARRIER_TIMEOUT: Duration = Duration::from_millis(50);
-const CALLBACK_FRESHNESS: Duration = Duration::from_secs(2);
 const PROCESSOR_QUEUE_CAPACITY: usize = 128;
 
 #[derive(Debug, Error)]
@@ -41,11 +39,16 @@ pub struct CaptureOutcome {
     pub pcm_i16: Vec<i16>,
     pub dropped_audio: bool,
     pub barrier_timed_out: bool,
+    pub first_sample_ms: Option<u64>,
+    pub first_signal_ms: Option<u64>,
+    pub native_sample_rate: u32,
 }
 
 pub type ProcessedAudioSink = Arc<dyn Fn(&[i16]) + Send + Sync>;
 
 enum AudioCommand {
+    Start(mpsc::SyncSender<Result<(), String>>),
+    Stop(mpsc::SyncSender<Result<(), String>>),
     Shutdown,
 }
 
@@ -69,7 +72,6 @@ struct ProcessorState {
     sink: Option<ProcessedAudioSink>,
     dropped: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
-    vad: IncrementalVoiceActivityDetector,
 }
 
 impl ProcessorState {
@@ -90,7 +92,6 @@ impl ProcessorState {
             sink: None,
             dropped,
             level_bits,
-            vad: IncrementalVoiceActivityDetector::default(),
         }
     }
 
@@ -115,7 +116,6 @@ impl ProcessorState {
         self.dropped.store(false, Ordering::SeqCst);
         self.output.clear();
         self.resampler = StreamingResampler::new(self.sample_rate);
-        self.vad = IncrementalVoiceActivityDetector::default();
         let pre_roll: Vec<f32> = self.pre_roll.iter().copied().collect();
         self.native_samples = pre_roll.len();
         self.emit_resampled(&pre_roll, false);
@@ -123,8 +123,6 @@ impl ProcessorState {
 
     fn finish(&mut self, barrier_timed_out: bool) -> CaptureOutcome {
         self.emit_resampled(&[], true);
-        let tail = self.vad.finish();
-        self.emit_pcm(tail);
         let expected = (self.native_samples as u64 * TARGET_SAMPLE_RATE as u64)
             .div_ceil(self.sample_rate as u64) as usize;
         self.output.truncate(expected);
@@ -136,6 +134,7 @@ impl ProcessorState {
             pcm_i16: std::mem::take(&mut self.output),
             dropped_audio: self.dropped.swap(false, Ordering::SeqCst),
             barrier_timed_out,
+            ..Default::default()
         }
     }
 
@@ -145,7 +144,6 @@ impl ProcessorState {
         self.output.clear();
         self.pre_roll.clear();
         self.resampler = StreamingResampler::new(self.sample_rate);
-        self.vad = IncrementalVoiceActivityDetector::default();
         self.level_bits.store(0, Ordering::Relaxed);
     }
 
@@ -158,13 +156,10 @@ impl ProcessorState {
             .into_iter()
             .map(|sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
             .collect();
-        match self.vad.push(&pcm) {
-            Ok(accepted) => self.emit_pcm(accepted),
-            Err(_) => {
-                self.dropped.store(true, Ordering::SeqCst);
-                self.emit_pcm(pcm);
-            }
+        if self.resampler.failed {
+            self.dropped.store(true, Ordering::SeqCst);
         }
+        self.emit_pcm(pcm);
     }
 
     fn emit_pcm(&mut self, pcm: Vec<i16>) {
@@ -179,69 +174,92 @@ impl ProcessorState {
 }
 
 struct StreamingResampler {
-    passthrough: bool,
+    sample_rate: u32,
     inner: Option<FftFixedInOut<f32>>,
     pending: Vec<f32>,
+    delay_remaining: usize,
+    input_samples: usize,
+    emitted_samples: usize,
+    failed: bool,
 }
 
 impl StreamingResampler {
     fn new(sample_rate: u32) -> Self {
-        if sample_rate == TARGET_SAMPLE_RATE {
-            return Self {
-                passthrough: true,
-                inner: None,
-                pending: Vec::new(),
-            };
-        }
-        let inner = FftFixedInOut::<f32>::new(
-            sample_rate as usize,
-            TARGET_SAMPLE_RATE as usize,
-            (sample_rate as usize / 50).max(1),
-            1,
-        )
-        .expect("valid audio sample rates");
+        let inner = (sample_rate != TARGET_SAMPLE_RATE).then(|| {
+            FftFixedInOut::<f32>::new(
+                sample_rate as usize,
+                TARGET_SAMPLE_RATE as usize,
+                (sample_rate as usize / 50).max(1),
+                1,
+            )
+            .expect("valid audio sample rates")
+        });
+        let delay_remaining = inner.as_ref().map_or(0, |r| r.output_delay());
         Self {
-            passthrough: false,
-            inner: Some(inner),
+            sample_rate,
+            inner,
             pending: Vec::new(),
+            delay_remaining,
+            input_samples: 0,
+            emitted_samples: 0,
+            failed: false,
         }
     }
 
+    fn append_block(&mut self, block: Vec<f32>, out: &mut Vec<f32>) {
+        let skip = self.delay_remaining.min(block.len());
+        self.delay_remaining -= skip;
+        out.extend_from_slice(&block[skip..]);
+    }
+
     fn push(&mut self, input: &[f32], finish: bool) -> Vec<f32> {
-        if self.passthrough {
+        self.input_samples += input.len();
+        if self.inner.is_none() {
             return input.to_vec();
         }
         self.pending.extend_from_slice(input);
-        let resampler = self.inner.as_mut().expect("resampler exists");
-        let chunk_size = resampler.input_frames_next();
+        let chunk_size = self.inner.as_ref().unwrap().input_frames_next();
         let mut output = Vec::new();
         while self.pending.len() >= chunk_size {
             let chunk: Vec<f32> = self.pending.drain(..chunk_size).collect();
-            if let Ok(mut channels) = resampler.process(&[chunk], None) {
-                output.append(&mut channels[0]);
+            match self.inner.as_mut().unwrap().process(&[chunk], None) {
+                Ok(mut channels) => self.append_block(channels.remove(0), &mut output),
+                Err(_) => self.failed = true,
             }
         }
-        if finish && !self.pending.is_empty() {
-            let chunk = std::mem::take(&mut self.pending);
-            if let Ok(mut channels) = resampler.process_partial(Some(&[chunk]), None) {
-                output.append(&mut channels[0]);
+        if finish {
+            let expected = (self.input_samples as u64 * TARGET_SAMPLE_RATE as u64)
+                .div_ceil(self.sample_rate as u64) as usize;
+            // Feed zero-padded blocks until the delayed filter tail has emerged,
+            // including when input ends exactly on a processing boundary.
+            while self.emitted_samples + output.len() < expected && !self.failed {
+                let mut chunk = std::mem::take(&mut self.pending);
+                chunk.resize(chunk_size, 0.0);
+                match self.inner.as_mut().unwrap().process(&[chunk], None) {
+                    Ok(mut channels) => self.append_block(channels.remove(0), &mut output),
+                    Err(_) => self.failed = true,
+                }
             }
+            output.truncate(expected.saturating_sub(self.emitted_samples));
         }
+        self.emitted_samples += output.len();
         output
     }
 }
 
 pub struct AudioCapture {
+    first_sample_at: Arc<AtomicU64>,
+    first_signal_at: Arc<AtomicU64>,
+    armed_at: AtomicU64,
+    device_name: String,
+    follows_default: bool,
     healthy: Arc<AtomicBool>,
-    last_callback_ms: Arc<AtomicU64>,
-    callback_sequence: Arc<AtomicU64>,
-    callback_signal: Arc<(Mutex<()>, Condvar)>,
     dropped: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
     sample_rate: u32,
     processor_tx: mpsc::SyncSender<ProcessorMessage>,
-    _stream_thread: JoinHandle<()>,
-    _processor_thread: JoinHandle<()>,
+    _stream_thread: Option<JoinHandle<()>>,
+    _processor_thread: Option<JoinHandle<()>>,
     cmd_tx: mpsc::Sender<AudioCommand>,
 }
 
@@ -275,6 +293,7 @@ impl AudioCapture {
             host.default_input_device()
                 .context(AudioError::NoInputDevice)?
         };
+        let device_name = device.name().context("input device name")?;
         let supported = device
             .default_input_config()
             .context(AudioError::NoSupportedConfig)?;
@@ -284,7 +303,9 @@ impl AudioCapture {
         let channels = stream_config.channels as usize;
 
         let healthy = Arc::new(AtomicBool::new(false));
-        let last_callback_ms = Arc::new(AtomicU64::new(0));
+        let first_sample_at = Arc::new(AtomicU64::new(0));
+        let first_signal_at = Arc::new(AtomicU64::new(0));
+        let last_callback_ms = first_sample_at.clone();
         let callback_sequence = Arc::new(AtomicU64::new(0));
         let callback_signal = Arc::new((Mutex::new(()), Condvar::new()));
         let dropped = Arc::new(AtomicBool::new(false));
@@ -322,6 +343,7 @@ impl AudioCapture {
         let stream_signal = callback_signal.clone();
         let stream_dropped = dropped.clone();
         let stream_processor = processor_tx.clone();
+        let stream_signal_at = first_signal_at.clone();
         let stream_thread = thread::spawn(move || {
             let stream = build_stream(
                 &device,
@@ -333,6 +355,7 @@ impl AudioCapture {
                 stream_sequence,
                 stream_signal,
                 stream_dropped,
+                stream_signal_at,
             );
             let stream = match stream {
                 Ok(stream) => stream,
@@ -342,16 +365,21 @@ impl AudioCapture {
                 }
             };
             stream_healthy.store(true, Ordering::SeqCst);
-            if let Err(error) = stream.play() {
-                stream_healthy.store(false, Ordering::SeqCst);
-                let _ = ready_tx.send(Err(error.to_string()));
-                return;
-            }
             let _ = ready_tx.send(Ok(()));
-            while !matches!(
-                cmd_rx.recv_timeout(Duration::from_millis(100)),
-                Ok(AudioCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected)
-            ) {}
+            while let Ok(command) = cmd_rx.recv() {
+                match command {
+                    AudioCommand::Start(reply) => {
+                        let _ = reply.send(stream.play().map_err(|e| e.to_string()));
+                    }
+                    AudioCommand::Stop(reply) => {
+                        let _ = reply.send(stream.pause().map_err(|e| e.to_string()));
+                    }
+                    AudioCommand::Shutdown => {
+                        let _ = stream.pause();
+                        break;
+                    }
+                }
+            }
             stream_healthy.store(false, Ordering::SeqCst);
         });
 
@@ -365,16 +393,18 @@ impl AudioCapture {
             }
         }
         Ok(Self {
+            first_sample_at,
+            first_signal_at,
+            armed_at: AtomicU64::new(0),
+            device_name,
+            follows_default: device_id.is_none(),
             healthy,
-            last_callback_ms,
-            callback_sequence,
-            callback_signal,
             dropped,
             level_bits,
             sample_rate,
             processor_tx,
-            _stream_thread: stream_thread,
-            _processor_thread: processor_thread,
+            _stream_thread: Some(stream_thread),
+            _processor_thread: Some(processor_thread),
             cmd_tx,
         })
     }
@@ -386,32 +416,67 @@ impl AudioCapture {
         self.sample_rate
     }
     pub fn is_healthy(&self) -> bool {
-        let last = self.last_callback_ms.load(Ordering::SeqCst);
-        self.healthy.load(Ordering::SeqCst)
-            && last != 0
-            && unix_time_millis().saturating_sub(last) <= CALLBACK_FRESHNESS.as_millis() as u64
+        self.healthy.load(Ordering::SeqCst) && self.device_matches()
+    }
+    fn device_matches(&self) -> bool {
+        let host = cpal::default_host();
+        let device = if self.follows_default {
+            host.default_input_device()
+        } else {
+            host.input_devices().ok().and_then(|mut devices| {
+                devices.find(|d| d.name().is_ok_and(|n| n == self.device_name))
+            })
+        };
+        device.is_some_and(|d| {
+            d.name().is_ok_and(|name| name == self.device_name)
+                && d.default_input_config()
+                    .is_ok_and(|format| format.sample_rate().0 == self.sample_rate)
+        })
+    }
+    pub fn input_status(&self) -> (bool, bool) {
+        (
+            self.first_sample_at.load(Ordering::Relaxed) != 0,
+            self.first_signal_at.load(Ordering::Relaxed) != 0,
+        )
     }
     pub fn set_processed_audio_sink(&self, sink: Option<ProcessedAudioSink>) {
         let _ = self.processor_tx.send(ProcessorMessage::SetSink(sink));
     }
-    pub fn begin_utterance(&self) {
+    pub fn begin_utterance(&self) -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
         let _ = self.processor_tx.send(ProcessorMessage::Begin(tx));
-        let _ = rx.recv_timeout(Duration::from_millis(100));
+        rx.recv_timeout(Duration::from_secs(2))
+            .context("start capture processor")?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.first_sample_at.store(0, Ordering::SeqCst);
+        self.first_signal_at.store(0, Ordering::SeqCst);
+        self.armed_at.store(monotonic_millis(), Ordering::SeqCst);
+        self.cmd_tx.send(AudioCommand::Start(tx))?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .context("start microphone")?
+            .map_err(anyhow::Error::msg)
     }
     pub fn cancel_utterance(&self) {
+        let _ = self.stop_input();
         let _ = self.processor_tx.send(ProcessorMessage::Cancel);
     }
     pub fn current_level(&self) -> f32 {
         f32::from_bits(self.level_bits.load(Ordering::Relaxed))
     }
 
+    fn stop_input(&self) -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx.send(AudioCommand::Stop(tx))?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .context("stop microphone")?
+            .map_err(anyhow::Error::msg)
+    }
+
     pub fn finish_utterance(&self) -> CaptureOutcome {
-        let timed_out = wait_for_next_callback(
-            &self.callback_sequence,
-            &self.callback_signal,
-            CALLBACK_BARRIER_TIMEOUT,
-        );
+        let timed_out = self.stop_input().is_err();
+        if timed_out {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         if self
             .processor_tx
@@ -427,7 +492,14 @@ impl AudioCapture {
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(mut outcome) => {
                 outcome.barrier_timed_out = timed_out;
-                outcome.dropped_audio |= self.dropped.load(Ordering::SeqCst);
+                outcome.dropped_audio |=
+                    self.dropped.load(Ordering::SeqCst) || !self.device_matches();
+                let armed = self.armed_at.load(Ordering::SeqCst);
+                let first = self.first_sample_at.load(Ordering::SeqCst);
+                let signal = self.first_signal_at.load(Ordering::SeqCst);
+                outcome.first_sample_ms = (first != 0).then(|| first.saturating_sub(armed));
+                outcome.first_signal_ms = (signal != 0).then(|| signal.saturating_sub(armed));
+                outcome.native_sample_rate = self.sample_rate;
                 outcome
             }
             Err(_) => CaptureOutcome {
@@ -448,7 +520,13 @@ impl AudioCapture {
 impl Drop for AudioCapture {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(AudioCommand::Shutdown);
+        if let Some(handle) = self._stream_thread.take() {
+            let _ = handle.join();
+        }
         let _ = self.processor_tx.send(ProcessorMessage::Shutdown);
+        if let Some(handle) = self._processor_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -463,6 +541,7 @@ fn build_stream(
     sequence: Arc<AtomicU64>,
     signal: Arc<(Mutex<()>, Condvar)>,
     dropped: Arc<AtomicBool>,
+    first_signal: Arc<AtomicU64>,
 ) -> Result<Stream> {
     macro_rules! callback {
         ($convert:expr) => {{
@@ -471,9 +550,31 @@ fn build_stream(
             let sequence = sequence.clone();
             let signal = signal.clone();
             let dropped = dropped.clone();
-            move |data, _| {
-                last_callback.store(unix_time_millis(), Ordering::SeqCst);
+            let first_signal = first_signal.clone();
+            move |data, info: &cpal::InputCallbackInfo| {
+                let now = monotonic_millis();
+                let stamp = info.timestamp();
+                let hardware_delay = stamp
+                    .callback
+                    .duration_since(&stamp.capture)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let captured = now.saturating_sub(hardware_delay).max(1);
+                let _ = last_callback.compare_exchange(
+                    0,
+                    captured,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                );
                 let samples: Vec<f32> = $convert(data);
+                if samples.iter().any(|s| *s != 0.0) {
+                    let _ = first_signal.compare_exchange(
+                        0,
+                        captured,
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                    );
+                }
                 if processor
                     .try_send(ProcessorMessage::Input(samples))
                     .is_err()
@@ -537,23 +638,9 @@ fn level(samples: &[f32]) -> f32 {
             .clamp(0.0, 1.0)
     }
 }
-fn unix_time_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
-}
-
-fn wait_for_next_callback(
-    sequence: &AtomicU64,
-    signal: &(Mutex<()>, Condvar),
-    timeout: Duration,
-) -> bool {
-    let observed = sequence.load(Ordering::SeqCst);
-    let mut guard = signal.0.lock();
-    signal.1.wait_for(&mut guard, timeout).timed_out()
-        && sequence.load(Ordering::SeqCst) == observed
+fn monotonic_millis() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 #[cfg(test)]
@@ -601,13 +688,25 @@ mod tests {
         assert!(!state.recording);
     }
     #[test]
-    fn callback_barrier_records_timeout() {
-        let sequence = AtomicU64::new(0);
-        let signal = (Mutex::new(()), Condvar::new());
-        assert!(wait_for_next_callback(
-            &sequence,
-            &signal,
-            Duration::from_millis(1)
-        ));
+    fn resampler_preserves_tail_and_duration_at_every_boundary() {
+        for rate in [16_000, 44_100, 48_000] {
+            for length in [rate as usize, rate as usize + 127, 101] {
+                let mut input = vec![0.0; length];
+                input[length - 1] = 1.0;
+                let mut resampler = StreamingResampler::new(rate);
+                let mut out = Vec::new();
+                for chunk in input.chunks(173) {
+                    out.extend(resampler.push(chunk, false));
+                }
+                out.extend(resampler.push(&[], true));
+                let expected = (length as u64 * 16_000).div_ceil(rate as u64) as usize;
+                assert_eq!(out.len(), expected, "rate={rate}, length={length}");
+                assert!(
+                    out.iter().rev().take(16).any(|v| v.abs() > 0.01),
+                    "lost tail at {rate}/{length}"
+                );
+                assert!(!resampler.failed);
+            }
+        }
     }
 }

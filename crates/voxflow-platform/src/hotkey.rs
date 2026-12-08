@@ -66,6 +66,8 @@ pub enum HotkeyError {
 
 /// Implemented by each platform/session-specific hotkey mechanism
 /// (`X11Hotkey`, `PortalHotkey`, `ManualBindingHotkey`, `MacHotkey`).
+// async-trait adds must_use to an already must-use boxed Future.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait GlobalHotkeyBackend: Send + Sync {
     async fn register(&self, binding: HotkeyBinding) -> Result<(), HotkeyError>;

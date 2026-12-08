@@ -158,7 +158,10 @@ mod platform {
 
     impl Drop for AppleSpeechEngine {
         fn drop(&mut self) {
-            unsafe { vf_apple_speech_destroy(self.handle.as_ptr()) }
+            unsafe {
+                vf_apple_speech_cancel(self.handle.as_ptr());
+                vf_apple_speech_destroy(self.handle.as_ptr());
+            }
         }
     }
 
@@ -173,7 +176,7 @@ mod platform {
         context
     }
 
-    async fn invoke_json(
+    pub(super) async fn invoke_json(
         start: impl FnOnce(*mut c_void, JsonCallback),
     ) -> Result<String, AppleSpeechError> {
         let (sender, receiver) = oneshot::channel::<String>();
@@ -264,6 +267,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires installed Apple speech assets on a prepared test Mac"]
     async fn accepts_streamed_int16_pcm_without_trapping() {
         let engine = AppleSpeechEngine::new("en-US", &[]).unwrap();
         engine.start().unwrap();
@@ -275,5 +279,236 @@ mod tests {
             .await
             .expect("Apple speech finalization timed out");
         assert!(result.is_ok(), "Apple speech returned {result:?}");
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusSnapshot {
+    pub bundle_id: String,
+    pub pid: i32,
+    pub window: u64,
+    pub element: u64,
+    pub secure: bool,
+    pub editable: bool,
+    #[serde(default)]
+    pub selection_location: Option<i64>,
+    #[serde(default)]
+    pub selection_length: Option<i64>,
+    #[serde(default)]
+    pub before_cursor: Option<String>,
+}
+
+impl FocusSnapshot {
+    pub fn can_deliver_to(&self, now: &Self) -> bool {
+        !self.secure
+            && !now.secure
+            && self.editable
+            && now.editable
+            && self.pid > 0
+            && self.pid == now.pid
+            && self.window != 0
+            && self.window == now.window
+            && self.element != 0
+            && self.element == now.element
+            && self.selection_location == now.selection_location
+            && self.selection_length == now.selection_length
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn vf_focus_snapshot() -> *mut std::ffi::c_char;
+    fn vf_apple_speech_free_string(value: *mut std::ffi::c_char);
+    fn vf_paste_text(text: *const std::ffi::c_char, restore: i32) -> i32;
+    fn vf_microphone_authorization() -> i32;
+    fn vf_request_microphone();
+    fn vf_cancel_asset_preparation();
+}
+
+pub fn capture_focus() -> FocusSnapshot {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let ptr = vf_focus_snapshot();
+        if ptr.is_null() {
+            return FocusSnapshot::default();
+        }
+        let value =
+            serde_json::from_slice(std::ffi::CStr::from_ptr(ptr).to_bytes()).unwrap_or_default();
+        vf_apple_speech_free_string(ptr);
+        value
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        FocusSnapshot::default()
+    }
+}
+
+pub fn microphone_authorization() -> i32 {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        vf_microphone_authorization()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        3
+    }
+}
+
+pub fn request_microphone() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        vf_request_microphone();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn paste_native(text: &str, restore: bool) -> Result<(), String> {
+    let text = std::ffi::CString::new(text).map_err(|_| "Text contains a null character")?;
+    if unsafe { vf_paste_text(text.as_ptr(), i32::from(restore)) } == 0 {
+        Ok(())
+    } else {
+        Err("Could not dispatch paste".into())
+    }
+}
+
+#[cfg(all(feature = "whisperkit", target_os = "macos"))]
+pub mod whisperkit {
+    use super::*;
+    use std::ffi::{c_char, c_void, CString};
+    unsafe extern "C" {
+        fn vf_whisperkit_prepare(
+            model: *const c_char,
+            install: i32,
+            context: *mut c_void,
+            callback: extern "C" fn(*mut c_void, *const c_char),
+        );
+        fn vf_whisperkit_transcribe(
+            model: *const c_char,
+            prompt: *const c_char,
+            samples: *const i16,
+            count: usize,
+            context: *mut c_void,
+            callback: extern "C" fn(*mut c_void, *const c_char),
+        );
+    }
+    async fn decode(
+        value: Result<String, AppleSpeechError>,
+    ) -> Result<serde_json::Value, AppleSpeechError> {
+        let json: serde_json::Value =
+            serde_json::from_str(&value?).map_err(|e| AppleSpeechError::Engine(e.to_string()))?;
+        if let Some(error) = json.get("error").and_then(|v| v.as_str()) {
+            return Err(AppleSpeechError::Engine(error.into()));
+        }
+        Ok(json)
+    }
+    pub async fn prepare(model: &str, install: bool) -> Result<(), AppleSpeechError> {
+        prepare_controlled(model, install, None, None).await
+    }
+    pub async fn prepare_controlled(
+        model: &str,
+        install: bool,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        progress: Option<voxflow_whisper::DownloadProgress>,
+    ) -> Result<(), AppleSpeechError> {
+        voxflow_whisper::prepare_whisperkit_assets(model, install, cancelled, progress)
+            .await
+            .map_err(|error| AppleSpeechError::Engine(error.to_string()))?;
+        let model = CString::new(model).map_err(|e| AppleSpeechError::Engine(e.to_string()))?;
+        decode(
+            super::platform::invoke_json(|context, callback| unsafe {
+                vf_whisperkit_prepare(model.as_ptr(), i32::from(install), context, callback)
+            })
+            .await,
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn transcribe(
+        model: &str,
+        prompt: &str,
+        samples: &[i16],
+    ) -> Result<String, AppleSpeechError> {
+        let model = CString::new(model).map_err(|e| AppleSpeechError::Engine(e.to_string()))?;
+        let prompt = CString::new(prompt).map_err(|e| AppleSpeechError::Engine(e.to_string()))?;
+        let json = decode(
+            super::platform::invoke_json(|context, callback| unsafe {
+                vf_whisperkit_transcribe(
+                    model.as_ptr(),
+                    prompt.as_ptr(),
+                    samples.as_ptr(),
+                    samples.len(),
+                    context,
+                    callback,
+                )
+            })
+            .await,
+        )
+        .await?;
+        Ok(json
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .into())
+    }
+}
+
+pub fn cancel_asset_preparation() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        vf_cancel_asset_preparation();
+    }
+}
+pub fn focused_range(location: i64, length: i64) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        unsafe extern "C" {
+            fn vf_focused_range(location: i64, length: i64) -> *mut std::ffi::c_char;
+        }
+        let ptr = vf_focused_range(location, length);
+        if ptr.is_null() {
+            return None;
+        }
+        let json: Option<serde_json::Value> =
+            serde_json::from_slice(std::ffi::CStr::from_ptr(ptr).to_bytes()).ok();
+        vf_apple_speech_free_string(ptr);
+        json?.get("text")?.as_str().map(str::to_string)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (location, length);
+        None
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[test]
+    fn focus_changes_secure_and_unknown_targets_cannot_receive_text() {
+        let start = FocusSnapshot {
+            pid: 42,
+            window: 1,
+            element: 2,
+            editable: true,
+            ..Default::default()
+        };
+        assert!(start.can_deliver_to(&start));
+        for now in [
+            FocusSnapshot {
+                pid: 43,
+                ..start.clone()
+            },
+            FocusSnapshot {
+                secure: true,
+                ..start.clone()
+            },
+            FocusSnapshot {
+                element: 3,
+                ..start.clone()
+            },
+            FocusSnapshot::default(),
+        ] {
+            assert!(!start.can_deliver_to(&now));
+        }
     }
 }

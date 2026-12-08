@@ -5,7 +5,7 @@
   "identifier": "com.maskedsyntax.voxflow",
   "build": {
     "beforeDevCommand": "pnpm exec vite",
-    "beforeBuildCommand": "pnpm exec vite build",
+    "beforeBuildCommand": "pnpm build",
     "devUrl": "http://localhost:1420",
     "frontendDist": "../dist"
   },
@@ -41,14 +41,21 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self' customprotocol: asset:",
+        "connect-src": "ipc: http://ipc.localhost",
+        "img-src": "'self' asset: http://asset.localhost data: blob:",
+        "style-src": "'self' 'unsafe-inline'",
+        "font-src": "'self' data:",
+        "object-src": "'none'",
+        "base-uri": "'none'",
+        "frame-src": "'none'"
+      }
     }
   },
   "bundle": {
     "active": true,
     "targets": [
-      "deb",
-      "appimage",
       "dmg",
       "app"
     ],
@@ -56,7 +63,6 @@
     "shortDescription": "Voice dictation for macOS. Hold a hotkey, speak, and cleaned text lands at the cursor.",
     "macOS": {
       "minimumSystemVersion": "26.0",
-      "signingIdentity": "Apple Development: aftaab2507@gmail.com (FC84RQ83VB)",
       "entitlements": "entitlements.plist"
     },
     "icon": [

@@ -16,21 +16,19 @@ export default function Hotkey({ settings, update }: PageProps) {
         />
       </Row>
       <Row label="Binding">
-        <span className="rounded-lg bg-neutral-100 px-3 py-2 font-mono text-sm dark:bg-neutral-800">
-          {settings.hotkey.label}
-        </span>
+        <Select value={settings.hotkey.label} options={[{ value: "Option+Ctrl", label: "Option + Control" }, { value: "Fn", label: "Fn / Globe" }]} onChange={label => update({ hotkey: { ...settings.hotkey, label } })} />
       </Row>
       <p className="text-xs text-neutral-500">
-        Option+Ctrl uses a global event tap on macOS. Enable VoxFlow under{" "}
-        <strong>Privacy &amp; Security → Accessibility</strong> so the hotkey and automatic paste
-        work system-wide.
+        Enable VoxFlow under{" "}
+        <strong>Privacy &amp; Security → Device Control and Data Access</strong> so the hotkey and automatic paste
+        work system-wide. On older macOS versions, this permission is called Accessibility.
       </p>
       <button
         type="button"
         className="text-sm text-accent underline"
         onClick={() => commands.openAccessibilitySettings()}
       >
-        Open Accessibility settings
+        Open keyboard access settings
       </button>
     </Section>
   );

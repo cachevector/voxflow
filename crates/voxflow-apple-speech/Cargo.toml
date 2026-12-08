@@ -5,7 +5,12 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+whisperkit = ["dep:voxflow-whisper"]
+
 [dependencies]
+voxflow-whisper = { workspace = true, optional = true, features = ["coreml-assets"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

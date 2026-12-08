@@ -1,9 +1,10 @@
 import type { PageProps } from "../App";
 import { useEffect, useState } from "react";
-import { commands } from "@/shared/tauri";
+import { commands, events } from "@/shared/tauri";
 import type { HistoryEntry, VocabularySuggestion } from "@/shared/types";
 
 export default function History({ settings, update }: PageProps) {
+  const [latest, setLatest] = useState<string | null>(null);
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -14,11 +15,16 @@ export default function History({ settings, update }: PageProps) {
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    commands.latestResult().then(setLatest).catch(e => setError(String(e)));
+    const subscription = events.onDictationState(event => {
+      if (event.state === "done" || event.state === "copied") commands.latestResult().then(setLatest).catch(e => setError(String(e)));
+    });
     commands
       .listHistory(100)
       .then(setEntries)
       .catch((e) => setError(String(e)))
       .finally(() => setLoading(false));
+    return () => { void subscription.then(unlisten => unlisten()); };
   }, []);
 
   const copy = async (text: string) => {
@@ -168,6 +174,13 @@ export default function History({ settings, update }: PageProps) {
             <div className="mt-3 flex gap-2">
               {editingId === e.id ? (
                 <>
+      <div className="rounded border p-3 text-sm">
+        <p>History is {settings.privacy.save_history ? "enabled" : "off"}. Your latest result is kept in memory until dismissed or replaced.</p>
+        {latest && <><p className="my-2 whitespace-pre-wrap">{latest}</p><button className="mr-3 text-accent underline" onClick={() => copy(latest).catch(e => setError(String(e)))}>Copy latest</button><button className="text-accent underline" onClick={() => commands.dismissLatestResult().then(() => setLatest(null)).catch(e => setError(String(e)))}>Dismiss latest</button></>}
+        <button className="ml-3 text-accent underline" onClick={() => commands.retryLast().then(() => setNotice("Retry queued. The latest result updates when recognition completes.")).catch(e => setError(String(e)))}>Retry last failed recording</button>
+        <button className="ml-3 text-red-500 underline" onClick={() => { if (window.confirm("Delete all saved transcript history?")) void commands.clearHistory().then(() => setEntries([])).catch(e => setError(String(e))); }}>Delete saved history</button>
+      </div>
+
                   <button
                     type="button"
                     className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"

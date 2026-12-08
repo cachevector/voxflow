@@ -5,51 +5,8 @@ group: Under the hood
 order: 10
 ---
 
-## The hotkey does nothing
+If no signal arrives, verify the selected input device and microphone permission. Bluetooth microphones may need time to switch profiles. An interrupted or incomplete recording should be retried rather than trusted as a complete transcript.
 
-Almost always Accessibility. VoxFlow needs it both to watch for <kbd>⌥</kbd> <kbd>⌃</kbd> and
-to paste, and macOS gives no visible error when it is missing.
+If focus changed, recover the result from History → latest result and copy it manually. Failed-recording audio is retained only in memory for up to five minutes for explicit retry. Dismissal or app exit removes recovery state.
 
-Check **System Settings → Privacy & Security → Accessibility**, then quit and relaunch
-VoxFlow. If you have rebuilt the app since granting access, remove the stale entry and add it
-again — see [Permissions](./permissions).
-
-## Recording produces nothing
-
-- Confirm Microphone access is granted, and that VoxFlow is listed. It only appears after the
-  app has asked for it at least once.
-- Check that the input device macOS is using is the one you are speaking into.
-- Very short utterances can be trimmed away entirely by voice activity detection. Try again
-  with a full sentence.
-
-## Text is transcribed but never appears
-
-Insertion works by putting text on the clipboard and sending a synthetic <kbd>⌘</kbd>
-<kbd>V</kbd>. Some apps refuse synthetic input, and secure fields refuse it by design.
-
-The transcript is still on your clipboard and still in history, so paste it yourself. If a
-specific app fails consistently, it is worth
-[opening an issue](https://github.com/cachevector/voxflow/issues) with the app named.
-
-## Transcription is slow
-
-- VoxFlow requires Apple Silicon and macOS 26. Older or Intel Macs are not supported.
-- Confirm the Apple language asset and large-v3-turbo fallback show Ready under Speech settings.
-- Check whether the delay is transcription or the rewrite call by running with
-  `RUST_LOG=voxflow=info` and reading the stage timings — see
-  [Performance budget](./performance).
-
-## The rewrite pass fails
-
-- Confirm the key is present in Keychain and correct for the provider you selected.
-- For a Custom Endpoint, confirm the base URL is reachable from this machine right now. A
-  home server over a VPN is only reachable while the VPN is up.
-- On repeated failure the raw transcript is still inserted, so a broken rewrite provider
-  degrades to plain dictation rather than losing your words.
-
-## The build fails
-
-- `whisper-rs` needs CMake. `brew install cmake`.
-- Xcode Command Line Tools must be installed: `xcode-select --install`.
-- Clear stale build state with `cargo clean` and rebuild if the workspace has been switched
-  between branches.
+Model installation failures remain visible and can be retried. No model download starts on hotkey release. Diagnostics are local and exclude audio, transcripts, credentials, and field contents; review before sharing.

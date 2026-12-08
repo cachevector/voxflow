@@ -2,7 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AudioDeviceInfo,
-  CostDashboard,
   HistoryEntry,
   HistoryCorrectionResult,
   Settings,
@@ -15,10 +14,6 @@ import type {
 export const commands = {
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  setProviderKey: (keyRef: string, secret: string) =>
-    invoke<void>("set_provider_key", { keyRef, secret }),
-  deleteProviderKey: (keyRef: string) => invoke<void>("delete_provider_key", { keyRef }),
-  getCostDashboard: () => invoke<CostDashboard>("get_cost_dashboard"),
   listHistory: (limit: number) => invoke<HistoryEntry[]>("list_history", { limit }),
   exportHistoryJson: (limit: number) => invoke<string>("export_history_json", { limit }),
   exportHistoryCsv: (limit: number) => invoke<string>("export_history_csv", { limit }),
@@ -33,11 +28,26 @@ export const commands = {
   respondToEditLearningSuggestion: (accepted: boolean) =>
     invoke<void>("respond_to_edit_learning_suggestion", { accepted }),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
+  retryLast: () => invoke<void>("retry_last"),
+  overlayFrameShown: (sessionId: number) => invoke<void>("overlay_frame_shown", { sessionId }),
+  cancelCurrent: () => invoke<void>("cancel_current"),
+  clearHistory: () => invoke<void>("clear_history"),
+  latestResult: () => invoke<string | null>("latest_result"),
+  dismissLatestResult: () => invoke<void>("dismiss_latest_result"),
+  diagnostics: () => invoke<Record<string, unknown>>("diagnostics"),
+  requestMicrophone: () => invoke<void>("request_microphone"),
+  practiceStart: () => invoke<void>("practice_start"),
+  cancelPractice: () => invoke<void>("cancel_practice"),
+  practiceStop: () => invoke<string>("practice_stop"),
+  installedModels: () => invoke<{ id: string; bytes: number; active: boolean }[]>("installed_models"),
+  removeModel: (modelId: string) => invoke<void>("remove_model", { modelId }),
+  openReleases: () => invoke<void>("open_releases"),
   getPermissionStatus: () =>
     invoke<{
       accessibility_hint: string;
       accessibility_granted: boolean;
       microphone_hint: string;
+      microphone_authorization: number;
       input_monitoring_hint: string;
       input_monitoring_granted: boolean;
     }>("get_permission_status"),
@@ -45,13 +55,15 @@ export const commands = {
   openInputMonitoringSettings: () => invoke<void>("open_input_monitoring_settings"),
   pasteText: (text: string) => invoke<{ success: boolean }>("paste_text", { text }),
   whisperModelReady: () => invoke<boolean>("whisper_model_ready"),
-  downloadWhisperModel: () => invoke<string>("download_whisper_model"),
+  cancelModelInstall: () => invoke<void>("cancel_model_install"),
   getSpeechCapabilities: () => invoke<SpeechCapabilities>("get_speech_capabilities"),
   prepareSpeechModels: () => invoke<string>("prepare_speech_models"),
   completeOnboarding: () => invoke<void>("complete_onboarding"),
 };
 
 export const events = {
+  onPracticeExpired: (cb: () => void): Promise<UnlistenFn> => listen("speech://practice-expired", cb),
+  onInputStatus: (cb: (status: [boolean, boolean]) => void): Promise<UnlistenFn> => listen<[boolean, boolean]>("dictation://input-status", e => cb(e.payload)),
   onDictationState: (cb: (event: StateEvent) => void): Promise<UnlistenFn> =>
     listen<StateEvent>("dictation://state", (e) => cb(e.payload)),
   onDictationAmplitude: (cb: (level: number) => void): Promise<UnlistenFn> =>

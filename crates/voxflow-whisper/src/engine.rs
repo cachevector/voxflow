@@ -1,11 +1,13 @@
-use crate::model::{ensure_model_downloaded, model_path_for_id};
+use crate::model::model_path_for_id;
 use parking_lot::Mutex;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::sync::Once;
 use std::time::Instant;
 use thiserror::Error;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 #[derive(Debug, Error)]
 pub enum WhisperError {
@@ -17,10 +19,14 @@ pub enum WhisperError {
     EmptyAudio,
 }
 
+struct LoadedWhisper {
+    state: WhisperState,
+    _context: WhisperContext,
+}
+
 pub struct WhisperEngine {
     model_id: String,
-    context: Mutex<Option<WhisperContext>>,
-    loaded_path: Mutex<Option<PathBuf>>,
+    context: Mutex<Option<LoadedWhisper>>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,11 +40,13 @@ pub struct WhisperOutput {
 
 impl WhisperEngine {
     pub fn new(model_id: impl Into<String>) -> Self {
+        // whisper.cpp debug logs can contain decoded tokens. Disable its native
+        // logging before creating any model; app diagnostics are structured.
+        whisper_rs::install_logging_hooks();
         configure_metal_runtime();
         Self {
             model_id: model_id.into(),
             context: Mutex::new(None),
-            loaded_path: Mutex::new(None),
         }
     }
 
@@ -51,7 +59,14 @@ impl WhisperEngine {
     }
 
     pub async fn prewarm(&self) -> Result<(), WhisperError> {
-        let path = ensure_model_downloaded(&self.model_id)
+        let path =
+            model_path_for_id(&self.model_id).map_err(|e| WhisperError::Model(e.to_string()))?;
+        if !path.is_file() {
+            return Err(WhisperError::Model(
+                "Install the model in Settings first".into(),
+            ));
+        }
+        crate::model::verify_model(&path, &self.model_id)
             .await
             .map_err(|e| WhisperError::Model(e.to_string()))?;
         self.load_from_path(&path)
@@ -70,8 +85,20 @@ impl WhisperEngine {
             context_params,
         )
         .map_err(|e| WhisperError::Model(e.to_string()))?;
-        *ctx_guard = Some(ctx);
-        *self.loaded_path.lock() = Some(path.to_path_buf());
+        let mut state = ctx
+            .create_state()
+            .map_err(|e| WhisperError::Inference(e.to_string()))?;
+        // Allocate and compile inference kernels before reporting readiness.
+        let _ = decode(
+            &mut state,
+            &vec![0.0; 16_000],
+            None,
+            SamplingStrategy::Greedy { best_of: 1 },
+        )?;
+        *ctx_guard = Some(LoadedWhisper {
+            state,
+            _context: ctx,
+        });
         Ok(())
     }
 
@@ -92,58 +119,50 @@ impl WhisperEngine {
         sample_rate: u32,
         initial_prompt: Option<&str>,
     ) -> Result<WhisperOutput, WhisperError> {
+        if sample_rate != 16_000 {
+            return Err(WhisperError::Inference(
+                "Expected preprocessed 16 kHz mono PCM".into(),
+            ));
+        }
         if pcm_i16.is_empty() {
             return Err(WhisperError::EmptyAudio);
         }
 
         let path = if self.context.lock().is_none() {
-            ensure_model_downloaded(&self.model_id)
-                .await
-                .map_err(|e| WhisperError::Model(e.to_string()))?
+            let path = model_path_for_id(&self.model_id)
+                .map_err(|e| WhisperError::Model(e.to_string()))?;
+            if !path.is_file() {
+                return Err(WhisperError::Model(
+                    "Prepare the speech model in Settings before recording".into(),
+                ));
+            }
+            path
         } else {
             model_path_for_id(&self.model_id).map_err(|e| WhisperError::Model(e.to_string()))?
         };
+        if self.context.lock().is_none() {
+            crate::model::verify_model(&path, &self.model_id)
+                .await
+                .map_err(|e| WhisperError::Model(e.to_string()))?;
+        }
         self.load_from_path(&path)?;
 
-        let audio_f32: Vec<f32> = if sample_rate == 16_000 {
-            pcm_i16.iter().map(|&s| s as f32 / 32768.0).collect()
-        } else {
-            resample_to_16k(pcm_i16, sample_rate)
-        };
-
-        let ctx = self.context.lock();
-        let ctx = ctx
-            .as_ref()
+        let audio_f32: Vec<f32> = pcm_i16.iter().map(|&s| s as f32 / 32768.0).collect();
+        let mut loaded = self.context.lock();
+        let loaded = loaded
+            .as_mut()
             .ok_or_else(|| WhisperError::Model("context not loaded".into()))?;
-
         let greedy_started = Instant::now();
         let mut greedy = decode(
-            ctx,
+            &mut loaded.state,
             &audio_f32,
             initial_prompt,
             SamplingStrategy::Greedy { best_of: 1 },
         )?;
         greedy.greedy_ms = greedy_started.elapsed().as_millis() as u64;
-        if !should_retry_with_beam(&greedy) {
-            return Ok(greedy);
-        }
-        let beam_started = Instant::now();
-        let mut beam = decode(
-            ctx,
-            &audio_f32,
-            initial_prompt,
-            SamplingStrategy::BeamSearch {
-                beam_size: 5,
-                patience: -1.0,
-            },
-        )?;
-        beam.used_beam_retry = true;
-        beam.greedy_ms = greedy.greedy_ms;
-        beam.beam_ms = Some(beam_started.elapsed().as_millis() as u64);
-        if beam.text.is_empty() && !greedy.text.is_empty() {
-            return Ok(greedy);
-        }
-        Ok(beam)
+        // Production dictation performs one decode. Confidence-triggered full
+        // reruns have no corpus evidence and cause unpredictable tail latency.
+        Ok(greedy)
     }
 }
 
@@ -162,14 +181,11 @@ fn configure_metal_runtime() {
 fn configure_metal_runtime() {}
 
 fn decode(
-    ctx: &WhisperContext,
+    state: &mut WhisperState,
     audio_f32: &[f32],
     initial_prompt: Option<&str>,
     strategy: SamplingStrategy,
 ) -> Result<WhisperOutput, WhisperError> {
-    let mut state = ctx
-        .create_state()
-        .map_err(|e| WhisperError::Inference(e.to_string()))?;
     let mut params = FullParams::new(strategy);
     params.set_n_threads(num_cpus());
     params.set_translate(false);
@@ -181,6 +197,7 @@ fn decode(
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
+    params.set_no_timestamps(audio_f32.len() <= 30 * 16_000);
     if let Some(prompt) = initial_prompt.filter(|p| !p.is_empty()) {
         params.set_initial_prompt(prompt);
     }
@@ -227,37 +244,6 @@ fn decode(
     })
 }
 
-fn should_retry_with_beam(output: &WhisperOutput) -> bool {
-    output.text.trim().is_empty()
-        || output.mean_token_probability.is_some_and(|p| p < 0.55)
-        || suspiciously_repetitive(&output.text)
-}
-
-fn suspiciously_repetitive(text: &str) -> bool {
-    let words: Vec<String> = text
-        .split_whitespace()
-        .map(|word| {
-            word.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|word| !word.is_empty())
-        .collect();
-    for width in 1..=3 {
-        if words.len() < width * 3 {
-            continue;
-        }
-        for start in 0..=words.len() - width * 3 {
-            let phrase = &words[start..start + width];
-            if phrase == &words[start + width..start + width * 2]
-                && phrase == &words[start + width * 2..start + width * 3]
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Parenthesised sound events Whisper emits when it hears no speech.
 const NON_SPEECH_HINTS: &[&str] = &[
     "blank_audio",
@@ -294,7 +280,8 @@ pub fn strip_non_speech_markers(text: &str) -> String {
         };
 
         let inner = rest[start + 1..end].trim().to_lowercase();
-        let drop = open == '[' || NON_SPEECH_HINTS.iter().any(|hint| inner.contains(hint));
+        let drop = NON_SPEECH_HINTS.iter().any(|hint| inner == *hint)
+            || ["upbeat music", "music playing", "background noise"].contains(&inner.as_str());
 
         out.push_str(&rest[..start]);
         if !drop {
@@ -367,6 +354,10 @@ mod marker_tests {
     #[test]
     fn tolerates_unclosed_bracket() {
         assert_eq!(strip_non_speech_markers("hello [oops"), "hello [oops");
+        assert_eq!(
+            strip_non_speech_markers("use array[index] and (music theory)"),
+            "use array[index] and (music theory)"
+        );
     }
 }
 
@@ -388,29 +379,16 @@ fn num_cpus() -> i32 {
         .clamp(1, 8)
 }
 
-fn resample_to_16k(pcm_i16: &[i16], sample_rate: u32) -> Vec<f32> {
-    if sample_rate == 0 {
-        return Vec::new();
-    }
-    let ratio = 16_000.0 / sample_rate as f64;
-    let out_len = ((pcm_i16.len() as f64) * ratio).ceil() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src = (i as f64 / ratio) as usize;
-        let sample = pcm_i16.get(src).copied().unwrap_or(0);
-        out.push(sample as f32 / 32768.0);
-    }
-    out
-}
-
 #[cfg(test)]
-mod tests {
+mod input_tests {
     use super::*;
-
-    #[test]
-    fn resample_identity_at_16k() {
-        let pcm = vec![0_i16, 1000, -1000, 500];
-        let f32 = resample_to_16k(&pcm, 16_000);
-        assert_eq!(f32.len(), 4);
+    #[tokio::test]
+    async fn rejects_unprocessed_audio_before_loading_any_model() {
+        let engine = WhisperEngine::new("large-v3-turbo-q5_0");
+        assert!(matches!(
+            engine.transcribe_pcm_i16(&[1, 2, 3], 48_000, None).await,
+            Err(WhisperError::Inference(_))
+        ));
+        assert!(!engine.is_loaded());
     }
 }

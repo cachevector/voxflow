@@ -122,9 +122,7 @@ pub fn apply_rules(text: &str, mode: OutputMode) -> String {
             if trimmed.is_empty() {
                 return String::new();
             }
-            let mut chars = trimmed.chars();
-            let first = chars.next().unwrap().to_uppercase().collect::<String>();
-            format!("{first}{}", chars.as_str())
+            trimmed.to_string()
         }
     }
 }
@@ -148,87 +146,8 @@ pub fn finalize_text(text: &str, mode: OutputMode) -> String {
         return String::new();
     }
 
-    let mut result = capitalize_first(&insert_missing_sentence_spaces(trimmed));
-
-    // Only append terminal punctuation when the utterance doesn't already end
-    // in a sentence terminator; an existing `,`/`:` etc. is left as the writer
-    // dictated it (they may be mid-thought across dictations).
-    let last_significant = result.chars().rev().find(|c| !c.is_whitespace());
-    let already_terminated = matches!(last_significant, Some('.' | '!' | '?' | '…'));
-    if !already_terminated {
-        if is_question(trimmed) {
-            result.push('?');
-        } else {
-            result.push('.');
-        }
-    }
-
-    // Trailing space keeps the next dictation from butting up against this one.
-    result.push(' ');
-    result
-}
-
-/// Repairs sentences that were glued together with no space after the
-/// terminator ("done.Next one" -> "done. Next one").
-///
-/// Deliberately narrow to avoid corrupting things that legitimately contain a
-/// dot: a space is only inserted when the punctuation is preceded by a
-/// *lowercase* letter and followed by an *uppercase* one. That leaves decimals
-/// ("3.14"), file names ("main.rs"), and initialisms ("U.S.A") untouched.
-fn insert_missing_sentence_spaces(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len() + 8);
-
-    for (i, &c) in chars.iter().enumerate() {
-        out.push(c);
-        if !matches!(c, '.' | '!' | '?' | ',' | ';' | ':') {
-            continue;
-        }
-        let prev_is_lower = i
-            .checked_sub(1)
-            .and_then(|p| chars.get(p))
-            .is_some_and(|p| p.is_lowercase());
-        let next_is_upper = chars.get(i + 1).is_some_and(|n| n.is_uppercase());
-        if prev_is_lower && next_is_upper {
-            out.push(' ');
-        }
-    }
-    out
-}
-
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
-}
-
-/// Heuristic question detection for the local (no-AI) path. Looks at the first
-/// word: interrogatives (who/what/why…) and leading auxiliaries (is/do/can…)
-/// almost always open a spoken question. Not perfect — "Will" as a name would
-/// be a false positive — but a reasonable default, and the AI rewrite pass does
-/// better when it's enabled.
-fn is_question(text: &str) -> bool {
-    let first_word: String = text
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_alphabetic() || *c == '\'')
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-
-    // Contractions are matched on their stem ("isn't" -> "isn", "don't" -> "don").
-    const OPENERS: &[&str] = &[
-        "who", "what", "when", "where", "why", "which", "whom", "whose", "how", "is", "are", "am",
-        "was", "were", "do", "does", "did", "can", "could", "would", "should", "will", "shall",
-        "may", "might", "have", "has", "had", "isn", "aren", "wasn", "weren", "don", "doesn",
-        "didn", "can", "couldn", "wouldn", "shouldn", "won", "haven", "hasn", "hadn", "ain",
-    ];
-
-    // Match on the part before any apostrophe so contractions resolve to their
-    // stem ("isn't" -> "isn", "don't" -> "don").
-    let stem = first_word.split('\'').next().unwrap_or("");
-    OPENERS.contains(&stem)
+    // The recognizer owns punctuation and casing. Preserve wording and literal payloads.
+    format!("{trimmed} ")
 }
 
 /// Builds the system prompt sent to the AI rewrite call, layering per-app
@@ -271,13 +190,11 @@ pub fn system_prompt_for_mode(
 }
 
 pub fn apply_snippets(text: &str, snippets: &[voxflow_config::Snippet]) -> String {
-    let mut result = text.to_string();
-    for snippet in snippets {
-        if result.contains(&snippet.trigger) {
-            result = result.replace(&snippet.trigger, &snippet.expansion);
-        }
-    }
-    result
+    snippets
+        .iter()
+        .find(|s| s.trigger.trim().eq_ignore_ascii_case(text.trim()))
+        .map(|s| s.expansion.clone())
+        .unwrap_or_else(|| text.to_string())
 }
 
 pub fn apply_dictionary(text: &str, dictionary: &[voxflow_config::DictionaryEntry]) -> String {
@@ -301,85 +218,20 @@ mod tests {
     }
 
     #[test]
-    fn finalize_capitalizes_and_terminates_statement() {
+    fn faithful_output_preserves_case_numbers_and_negations() {
         assert_eq!(
-            finalize_text("hello world", OutputMode::Balanced),
-            "Hello world. "
-        );
-    }
-
-    #[test]
-    fn finalize_detects_questions() {
-        assert_eq!(
-            finalize_text("who am i", OutputMode::Balanced),
-            "Who am i? "
+            finalize_text("do not deploy build 42", OutputMode::Balanced),
+            "do not deploy build 42 "
         );
         assert_eq!(
-            finalize_text("can you help me", OutputMode::Balanced),
-            "Can you help me? "
+            finalize_text("what I meant was", OutputMode::Balanced),
+            "what I meant was "
         );
-        assert_eq!(
-            finalize_text("isn't it late", OutputMode::Balanced),
-            "Isn't it late? "
-        );
-    }
-
-    #[test]
-    fn finalize_respects_existing_terminator() {
-        assert_eq!(
-            finalize_text("Stop right there!", OutputMode::Balanced),
-            "Stop right there! "
-        );
-        assert_eq!(
-            finalize_text("Already done.", OutputMode::Balanced),
-            "Already done. "
-        );
-    }
-
-    #[test]
-    fn finalize_leaves_code_and_terminal_alone() {
         assert_eq!(finalize_text("ls -la", OutputMode::TerminalSafe), "ls -la");
         assert_eq!(
             finalize_text("let x = 1", OutputMode::CodePreserve),
             "let x = 1"
         );
-    }
-
-    #[test]
-    fn finalize_repairs_missing_space_after_terminator() {
-        assert_eq!(
-            finalize_text("this is done.Next one starts", OutputMode::Balanced),
-            "This is done. Next one starts. "
-        );
-        assert_eq!(
-            finalize_text("wait,Then go", OutputMode::Balanced),
-            "Wait, Then go. "
-        );
-    }
-
-    #[test]
-    fn finalize_does_not_break_dotted_tokens() {
-        // Decimals, filenames, and initialisms must survive untouched.
-        assert_eq!(
-            finalize_text("the value is 3.14 exactly", OutputMode::Balanced),
-            "The value is 3.14 exactly. "
-        );
-        assert_eq!(
-            finalize_text("open main.rs now", OutputMode::Balanced),
-            "Open main.rs now. "
-        );
-        assert_eq!(
-            finalize_text("I live in the U.S.A", OutputMode::Balanced),
-            "I live in the U.S.A. "
-        );
-    }
-
-    #[test]
-    fn finalize_trailing_space_separates_dictations() {
-        // Two consecutive dictations concatenate cleanly instead of running on.
-        let a = finalize_text("first sentence", OutputMode::Balanced);
-        let b = finalize_text("second sentence", OutputMode::Balanced);
-        assert_eq!(format!("{a}{b}"), "First sentence. Second sentence. ");
     }
 
     #[test]
@@ -397,10 +249,10 @@ mod tests {
     }
 
     #[test]
-    fn apply_dictionary_fixes_leetcode_split() {
+    fn dictionary_does_not_guess_unconfirmed_names() {
         assert_eq!(
             apply_dictionary("topics from lead code only", &[]),
-            "topics from LeetCode only"
+            "topics from lead code only"
         );
     }
 
