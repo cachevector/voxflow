@@ -11,7 +11,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&open_settings, &quit])?;
 
     TrayIconBuilder::new()
-        .icon(app.default_window_icon().cloned().unwrap())
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/tray-template.png"
+        ))?)
+        .icon_as_template(true)
+        .tooltip("VoxFlow")
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open_settings" => crate::windows::show_main(app),
