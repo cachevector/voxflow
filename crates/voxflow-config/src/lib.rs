@@ -258,6 +258,9 @@ pub const LEGACY_REWRITE_PROMPT: &str = "You clean up dictated speech. Remove fi
 /// Default Groq cleanup prompt: grammar, fillers, and technical-term repair.
 pub const DEFAULT_REWRITE_PROMPT: &str = "You clean up dictated speech from a software engineer. Remove filler words and false starts (um, uh, hmm, er). Fix grammar, punctuation, and capitalization. Repair technical terms that speech-to-text commonly splits or misspells (product names, APIs, frameworks, CLI tools, compound words such as handoff or LeetCode). Do NOT add content, invent facts, or rephrase for style. Return ONLY the corrected text with no quotes or markdown.";
 
+/// Local Whisper model used when no qualified release selection names one.
+pub const DEFAULT_WHISPER_MODEL: &str = "small.en";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeechConfig {
     pub engine: TranscriptionEnginePreference,
@@ -270,7 +273,7 @@ pub struct SpeechConfig {
     #[serde(default = "default_whisperkit_model")]
     pub whisperkit_model_id: String,
     pub prewarm_on_launch: bool,
-    /// Incremented after the macOS 26 speech assets and turbo fallback are prepared.
+    /// Incremented after the macOS 26 speech assets and Whisper fallback are prepared.
     #[serde(default)]
     pub preparation_version: u32,
 }
@@ -305,7 +308,10 @@ impl Default for SpeechConfig {
             {
                 selected.model.clone()
             } else {
-                "large-v3-turbo-q5_0".into()
+                // small.en matched turbo's accuracy on dictation-length clips at
+                // a quarter of the latency: whisper.cpp encodes a fixed 30 s
+                // window, so turbo costs ~1 s even for a one-word utterance.
+                DEFAULT_WHISPER_MODEL.into()
             },
             example_sentence: String::new(),
             whisperkit_model_id: if selected.qualified
@@ -525,7 +531,7 @@ fn migrate_settings_json(value: &mut serde_json::Value) {
             serde_json::json!({
                 "engine": "automatic",
                 "preferred_locale": "system",
-                "fallback_model_id": "large-v3-turbo-q5_0",
+                "fallback_model_id": DEFAULT_WHISPER_MODEL,
                 "prewarm_on_launch": prewarm,
                 "preparation_version": 0
             }),
@@ -675,7 +681,7 @@ mod tests {
         assert_eq!(s.rewrite_policy, RewritePolicy::Off);
         assert!(!s.privacy.save_history);
         assert_eq!(s.speech.engine, TranscriptionEnginePreference::Automatic);
-        assert_eq!(s.speech.fallback_model_id, "large-v3-turbo-q5_0");
+        assert_eq!(s.speech.fallback_model_id, DEFAULT_WHISPER_MODEL);
         assert!(s.launch_at_login);
         assert_eq!(s.max_history_entries(), u32::MAX);
         assert!(s.rewrite_prompt.contains("Repair technical terms"));
@@ -733,6 +739,6 @@ mod tests {
         let migrated: Settings = serde_json::from_value(value).unwrap();
         assert_eq!(migrated.rewrite_policy, RewritePolicy::Off);
         assert!(!migrated.speech.prewarm_on_launch);
-        assert_eq!(migrated.speech.fallback_model_id, "large-v3-turbo-q5_0");
+        assert_eq!(migrated.speech.fallback_model_id, DEFAULT_WHISPER_MODEL);
     }
 }

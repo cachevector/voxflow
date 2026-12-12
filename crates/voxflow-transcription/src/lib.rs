@@ -36,6 +36,13 @@ pub struct StageTimings {
     pub local_cleanup_ms: u64,
     pub cloud_cleanup_ms: Option<u64>,
     pub insertion_ms: u64,
+    /// Breakdown of `insertion_ms`. Focus check: the Accessibility snapshot of
+    /// the focused field, including the wait for the main thread.
+    pub insert_focus_ms: Option<u64>,
+    /// Clipboard write + Cmd+V dispatch, excluding the completion callback.
+    pub insert_paste_ms: Option<u64>,
+    /// Completion callback run after dispatch (state emit + overlay hide).
+    pub insert_callback_ms: Option<u64>,
     pub total_after_key_up_ms: u64,
 }
 

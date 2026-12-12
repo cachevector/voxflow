@@ -53,7 +53,7 @@ export default function Transcription({ settings, update }: PageProps) {
         />
       </Row>
       <Row label="Local Whisper model" hint="Model selection is provisional until real US English evaluation passes. Install a newly selected model explicitly.">
-        <Select value={settings.speech.fallback_model_id} onChange={fallback_model_id => update({ speech: { ...settings.speech, fallback_model_id, preparation_version: 0 } })} options={[{ value: "base.en", label: "Base English (141 MB)" }, { value: "small.en", label: "Small English (465 MB)" }, { value: "large-v3-turbo-q5_0", label: "Turbo Q5 (547 MB)" }]} />
+        <Select value={settings.speech.fallback_model_id} onChange={fallback_model_id => update({ speech: { ...settings.speech, fallback_model_id, preparation_version: 0 } })} options={[{ value: "base.en", label: "Base English (141 MB)" }, { value: "small.en", label: "Small English (465 MB) — recommended" }, { value: "large-v3-turbo-q5_0", label: "Turbo Q5 (547 MB) — slower, ~1 s per dictation" }]} />
       </Row>
       <Row label="Installed model" hint="Save your selection before preparing it">
         <span className="text-xs text-neutral-500">{capabilities?.fallback_model_ready ? "Ready" : "Not prepared"}</span>

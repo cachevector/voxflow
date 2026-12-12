@@ -460,7 +460,9 @@ impl DictationPipeline {
             return Ok(self.error_result("Dictation cancelled"));
         }
         self.latest_result = Some(transcript_text.clone());
+        let focus_started = Instant::now();
         let now = voxflow_apple_speech::capture_focus();
+        let insert_focus_ms = focus_started.elapsed().as_millis() as u64;
         if now.secure {
             self.cancelled
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -486,6 +488,8 @@ impl DictationPipeline {
             .focus_at_start
             .take()
             .is_some_and(|start| start.can_deliver_to(&now));
+        let callback_timer = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let mut paste_call_ms: Option<u64> = None;
         let insert_result = if self.practice {
             self.state = DictationState::Done;
             InsertResult {
@@ -505,15 +509,28 @@ impl DictationPipeline {
                 restored_clipboard: false,
             }
         } else {
-            match self
+            // The completion callback runs inside the insert call; time it
+            // separately so the paste itself can be told apart from UI work.
+            let callback_ms = callback_timer.clone();
+            let timed_completion = move || {
+                let started = Instant::now();
+                on_insertion_complete();
+                callback_ms.store(
+                    started.elapsed().as_millis() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            };
+            let paste_started = Instant::now();
+            let outcome = self
                 .inserter
                 .insert_with_dispatch(
                     &transcript_text,
                     settings.clipboard_restore,
-                    on_insertion_complete,
+                    timed_completion,
                 )
-                .await
-            {
+                .await;
+            paste_call_ms = Some(paste_started.elapsed().as_millis() as u64);
+            match outcome {
                 Ok(r) => {
                     self.state = DictationState::Done;
                     r
@@ -538,6 +555,20 @@ impl DictationPipeline {
         transcription.timings.capture_ms = report.capture_ms.unwrap_or(0);
         transcription.timings.vad_ms = report.end_to_vad_ms.unwrap_or(0);
         transcription.timings.insertion_ms = report.insert_ms.unwrap_or(0);
+        let callback_ms = match callback_timer.load(std::sync::atomic::Ordering::Relaxed) {
+            u64::MAX => None,
+            ms => Some(ms),
+        };
+        transcription.timings.insert_focus_ms = Some(insert_focus_ms);
+        transcription.timings.insert_callback_ms = callback_ms;
+        transcription.timings.insert_paste_ms =
+            paste_call_ms.map(|total| total.saturating_sub(callback_ms.unwrap_or(0)));
+        info!(
+            focus_ms = insert_focus_ms,
+            paste_ms = ?transcription.timings.insert_paste_ms,
+            callback_ms = ?callback_ms,
+            "insertion breakdown"
+        );
         transcription.timings.total_after_key_up_ms = report.total_after_key_up_ms.unwrap_or(0);
         info!(?report, "dictation latency");
 
