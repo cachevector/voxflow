@@ -381,37 +381,74 @@ public func requestMicrophone() { AVCaptureDevice.requestAccess(for: .audio) { _
 
 @_cdecl("vf_focus_snapshot")
 public func focusSnapshot() -> UnsafeMutablePointer<CChar>? {
-    onMain {
-        let app = NSWorkspace.shared.frontmostApplication
-        let focused = axValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute) as! AXUIElement?
-        let application = app.map { AXUIElementCreateApplication($0.processIdentifier) }
-        let window = application.flatMap { axValue($0, kAXFocusedWindowAttribute) }
-        let role = focused.flatMap { axValue($0, kAXRoleAttribute) as? String } ?? ""
-        let subrole = focused.flatMap { axValue($0, kAXSubroleAttribute) as? String } ?? ""
-        let secure = IsSecureEventInputEnabled() || subrole == "AXSecureTextField"
-        let terminal = ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty"].contains(app?.bundleIdentifier ?? "")
-        var range = CFRange(location: 0, length: 0)
-        var selectionKnown = false
-        var before: String?
-        if !secure, let focused, let raw = axValue(focused, kAXSelectedTextRangeAttribute), CFGetTypeID(raw) == AXValueGetTypeID() {
-            selectionKnown = AXValueGetValue(raw as! AXValue, .cfRange, &range)
-            if selectionKnown && range.location > 0 {
-                var preceding = CFRange(location: max(0, range.location - 2), length: min(2, range.location))
-                if let parameter = AXValueCreate(.cfRange, &preceding) {
-                    var text: CFTypeRef?
-                    if AXUIElementCopyParameterizedAttributeValue(focused, kAXStringForRangeParameterizedAttribute as CFString, parameter, &text) == .success { before = text as? String }
-                }
-            } else if selectionKnown { before = "" }
-        }
-        return jsonCString([
-            "bundle_id": app?.bundleIdentifier ?? "", "pid": app?.processIdentifier ?? 0,
-            "window": window.map { UInt(CFHash($0)) } ?? 0, "element": focused.map { UInt(CFHash($0)) } ?? 0,
-            "secure": secure, "editable": terminal || ["AXTextField", "AXTextArea", "AXComboBox"].contains(role),
-            "selection_location": selectionKnown ? range.location as Any : NSNull(),
-            "selection_length": selectionKnown ? range.length as Any : NSNull(),
-            "before_cursor": before.map { $0 as Any } ?? NSNull()
-        ])
+    // Kept as small, explicitly typed statements: one inferred closure ending
+    // in a mixed Any/Optional/NSNull dictionary literal exceeded the Xcode 26.0
+    // type checker's time limit and failed CI.
+    onMain { () -> UnsafeMutablePointer<CChar>? in
+        jsonCString(focusSnapshotFields())
     }
+}
+
+private func focusedElement() -> AXUIElement? {
+    guard let raw = axValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute),
+          CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+    return (raw as! AXUIElement)
+}
+
+private func focusSnapshotFields() -> [String: Any] {
+    let app: NSRunningApplication? = NSWorkspace.shared.frontmostApplication
+    let bundleID: String = app?.bundleIdentifier ?? ""
+    let focused: AXUIElement? = focusedElement()
+    var window: CFTypeRef? = nil
+    if let app {
+        window = axValue(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute)
+    }
+    var role = ""
+    var subrole = ""
+    if let focused {
+        role = axValue(focused, kAXRoleAttribute) as? String ?? ""
+        subrole = axValue(focused, kAXSubroleAttribute) as? String ?? ""
+    }
+    let secure: Bool = IsSecureEventInputEnabled() || subrole == "AXSecureTextField"
+    let terminals: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty"]
+    let editableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
+    let editable: Bool = terminals.contains(bundleID) || editableRoles.contains(role)
+
+    var range = CFRange(location: 0, length: 0)
+    var selectionKnown = false
+    var before: String? = nil
+    if !secure, let focused,
+       let raw = axValue(focused, kAXSelectedTextRangeAttribute),
+       CFGetTypeID(raw) == AXValueGetTypeID() {
+        selectionKnown = AXValueGetValue(raw as! AXValue, .cfRange, &range)
+        if selectionKnown && range.location > 0 {
+            before = textBefore(focused, location: range.location)
+        } else if selectionKnown {
+            before = ""
+        }
+    }
+
+    var fields: [String: Any] = [:]
+    fields["bundle_id"] = bundleID
+    fields["pid"] = app?.processIdentifier ?? 0
+    fields["window"] = window.map { UInt(CFHash($0)) } ?? 0
+    fields["element"] = focused.map { UInt(CFHash($0)) } ?? 0
+    fields["secure"] = secure
+    fields["editable"] = editable
+    fields["selection_location"] = selectionKnown ? range.location : NSNull()
+    fields["selection_length"] = selectionKnown ? range.length : NSNull()
+    fields["before_cursor"] = before ?? NSNull()
+    return fields
+}
+
+/// Up to two characters before the caret, used to decide on a leading space.
+private func textBefore(_ element: AXUIElement, location: CFIndex) -> String? {
+    var preceding = CFRange(location: max(0, location - 2), length: min(2, location))
+    guard let parameter = AXValueCreate(.cfRange, &preceding) else { return nil }
+    var text: CFTypeRef?
+    let status = AXUIElementCopyParameterizedAttributeValue(
+        element, kAXStringForRangeParameterizedAttribute as CFString, parameter, &text)
+    return status == .success ? text as? String : nil
 }
 @_cdecl("vf_paste_text")
 public func pasteText(_ text: UnsafePointer<CChar>, _ restore: Int32) -> Int32 {
