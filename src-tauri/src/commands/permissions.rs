@@ -134,15 +134,17 @@ pub fn whisper_model_ready(app: AppHandle) -> bool {
 #[tauri::command]
 pub async fn get_speech_capabilities(app: AppHandle) -> Result<SpeechCapabilities, String> {
     let settings_app = app.clone();
-    let settings = tauri::async_runtime::spawn_blocking(move || {
-        settings_app.state::<AppState>().engine.get_settings()
+    // Engine accessors block on the engine's own runtime, which panics when
+    // called from an async worker; both must run on a blocking thread.
+    let (settings, loaded) = tauri::async_runtime::spawn_blocking(move || {
+        let engine = &settings_app.state::<AppState>().engine;
+        (engine.get_settings(), engine.model_loaded())
     })
     .await
     .map_err(|error| error.to_string())?;
     let apple =
         voxflow_apple_speech::AppleSpeechEngine::capabilities(&settings.speech.preferred_locale)
             .await;
-    let loaded = app.state::<AppState>().engine.model_loaded();
     let apple_ready = apple.available && apple.installed_locales.contains(&apple.selected_locale);
     let ready = match settings.speech.engine {
         voxflow_config::TranscriptionEnginePreference::Apple => apple_ready,

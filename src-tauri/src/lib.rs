@@ -114,6 +114,12 @@ pub fn run() {
                     &url,
                     cfg!(debug_assertions),
                 ) {
+                    tracing::warn!(
+                        window = window.label(),
+                        command = invoke.message.command(),
+                        url = %url,
+                        "rejected IPC command"
+                    );
                     invoke
                         .resolver
                         .reject("Command is not available to this window or origin");
@@ -123,6 +129,28 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running voxflow");
+        .on_window_event(|window, event| {
+            // Closing Settings must only hide it: tray "Open Settings…" and Dock
+            // reopen both look the window up by label, and a destroyed window
+            // would leave them silently doing nothing until relaunch.
+            if window.label() == windows::MAIN_LABEL {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building voxflow")
+        .run(|app, event| {
+            // Clicking the Dock icon, or launching VoxFlow from Finder/Spotlight
+            // while it is already running, delivers Reopen to this instance
+            // instead of starting a second process.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                windows::show_main(app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }

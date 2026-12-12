@@ -66,9 +66,13 @@ pub fn hide_overlay_after(app: AppHandle, delay: Duration) {
 }
 
 pub fn show_main(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(MAIN_LABEL) {
-        let _ = window.show();
-        let _ = window.set_focus();
+    match app.get_webview_window(MAIN_LABEL) {
+        Some(window) => {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        None => tracing::warn!("settings window is unavailable"),
     }
 }
 
